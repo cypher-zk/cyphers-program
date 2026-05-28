@@ -495,6 +495,69 @@ pub mod cypher_program {
 
         Ok(())
     }
+
+    //  6. POST RESOLUTION
+    //  Oracle or creator posts the real-world answer.
+    //  Starts 1-hour dispute window.
+    // Minimum bond to create a market ($10 USDC)
+    const MIN_BOND: u64 = 10_000_000;
+
+    pub fn post_resolution(
+        ctx: Context<PostResolution>,
+        resolved_value: ResolvedValue,
+    ) -> Result<()> {
+        let group = &mut ctx.accounts.market_group;
+        let clock = Clock::get()?;
+
+        require!(
+            group.status == GroupStatus::Locked,
+            CyperError::MarketNotLocked
+        );
+
+        // validate resolved value type matches market type
+        match (group.market_type, resolved_value) {
+            (MarketType::YesNo, ResolvedValue::YesNo(_)) => {}
+            (MarketType::MultiOutcome, ResolvedValue::Outcome(idx)) => {
+                require!(
+                    idx < group.outcome_labels.len() as u8,
+                    CyperError::OutcomeOutOfRange
+                );
+            }
+            (MarketType::Accuracy, ResolvedValue::Numeric(_)) => {}
+            _ => return Err(CyperError::InvalidResolvedValue.into()),
+        }
+
+        // verify signer authority
+        match group.oracle_type {
+            OracleType::Pyth => {
+                require!(
+                    ctx.accounts.oracle_signer.key() == group.oracle_feed,
+                    CyperError::UnauthorizedOracle
+                );
+            }
+            OracleType::CreatorResolved => {
+                require!(
+                    ctx.accounts.oracle_signer.key() == group.creator,
+                    CyperError::UnauthorizedOracle
+                );
+            }
+        }
+
+        let dispute_deadline = clock.unix_timestamp + DISPUTE_WINDOW;
+        group.resolved_value = Some(resolved_value);
+        group.resolved_at = Some(clock.unix_timestamp);
+        group.dispute_deadline = Some(dispute_deadline);
+        group.status = GroupStatus::Resolving;
+
+        emit!(ResolutionPosted {
+            group: group.key(),
+            oracle_type: group.oracle_type,
+            resolved_value,
+            dispute_deadline,
+        });
+
+        Ok(())
+    }
 }
 
 // all the accounts structures below
@@ -730,4 +793,17 @@ pub struct LockMarket<'info> {
     pub cyper_market: Account<'info, CyperMarket>,
     // any market reference for participant count (optional)
     pub market_ref: Option<Account<'info, Market>>,
+}
+
+#[derive(Accounts)]
+pub struct PostResolution<'info> {
+    pub oracle_signer: Signer<'info>,
+    #[account(
+        mut,
+        seeds = [b"market_group", cyper_market.key().as_ref(), &market_group.group_index.to_le_bytes()],
+        bump = market_group.bump,
+    )]
+    pub market_group: Account<'info, MarketGroup>,
+    #[account(seeds = [b"cyper_market"], bump = cyper_market.bump)]
+    pub cyper_market: Account<'info, CyperMarket>,
 }

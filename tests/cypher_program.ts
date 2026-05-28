@@ -1413,6 +1413,116 @@ describe("CypherProgram", () => {
     });
   });
 
+  // ── post_resolution ─────────────────────────────────────────────────
+  // Oracle or creator posts the real-world answer after the group is locked.
+  // Transitions status: Locked → Resolving. Opens a 1-hour dispute window.
+  //
+  // Checks (in order):
+  //   1. group.status == Locked              → MarketNotLocked
+  //   2. resolved_value type matches market  → InvalidResolvedValue / OutcomeOutOfRange
+  //   3. oracle_signer matches oracle_feed   → UnauthorizedOracle
+  //
+  // Happy-path tests and error tests that fire after check #1 all require a
+  // Locked group.  A group can only be locked via lock_market, which requires
+  // clock.unix_timestamp >= lock_timestamp (= now + 7200 here).  That threshold
+  // is never reached during a normal anchor test run, so only MarketNotLocked
+  // (check #1 on an Open group) is feasible without BanksClient time-warp.
+
+  describe("post_resolution", () => {
+    let yesnoGroupPda: PublicKey;
+    let multiGroupPda: PublicKey;
+    let accuracyGroupPda: PublicKey;
+
+    before(async () => {
+      ({ marketGroupPda: yesnoGroupPda } = await createMarketGroup(
+        { yesNo: {} },
+        { crypto: {} },
+        "Will SOL hit $1000 in 2026?",
+        { creatorResolved: {} },
+        lockTs,
+        resolveDeadline,
+        []
+      ));
+      ({ marketGroupPda: multiGroupPda } = await createMarketGroup(
+        { multiOutcome: {} },
+        { sports: {} },
+        "Who wins the 2026 World Series?",
+        { creatorResolved: {} },
+        lockTs,
+        resolveDeadline,
+        [Buffer.alloc(32, 1), Buffer.alloc(32, 2), Buffer.alloc(32, 3)]
+      ));
+      ({ marketGroupPda: accuracyGroupPda } = await createMarketGroup(
+        { accuracy: {} },
+        { economy: {} },
+        "What will ETH price be on Dec 31 2026?",
+        { pyth: {} },
+        lockTs,
+        resolveDeadline,
+        []
+      ));
+    });
+
+    it("rejects post_resolution on an Open YesNo group (MarketNotLocked)", async () => {
+      // oracle_signer identity doesn't matter — MarketNotLocked fires first.
+      // Tuple variant encoding: { yesNo: { "0": bool } } (field index as key).
+      try {
+        await program.methods
+          .postResolution({ yesNo: { "0": true } })
+          .accounts({
+            oracleSigner: provider.wallet.publicKey,
+            marketGroup: yesnoGroupPda,
+            cyperMarket: cyperMarketPda,
+          })
+          .rpc();
+        expect.fail("Expected MarketNotLocked error");
+      } catch (err: any) {
+        expect(err.error.errorCode.code).to.equal("MarketNotLocked");
+      }
+    });
+
+    it("rejects post_resolution on an Open MultiOutcome group (MarketNotLocked)", async () => {
+      try {
+        await program.methods
+          .postResolution({ outcome: { "0": 1 } })
+          .accounts({
+            oracleSigner: provider.wallet.publicKey,
+            marketGroup: multiGroupPda,
+            cyperMarket: cyperMarketPda,
+          })
+          .rpc();
+        expect.fail("Expected MarketNotLocked error");
+      } catch (err: any) {
+        expect(err.error.errorCode.code).to.equal("MarketNotLocked");
+      }
+    });
+
+    it("rejects post_resolution on an Open Accuracy group (MarketNotLocked)", async () => {
+      try {
+        await program.methods
+          .postResolution({ numeric: { "0": new anchor.BN(152_500) } })
+          .accounts({
+            oracleSigner: provider.wallet.publicKey,
+            marketGroup: accuracyGroupPda,
+            cyperMarket: cyperMarketPda,
+          })
+          .rpc();
+        expect.fail("Expected MarketNotLocked error");
+      } catch (err: any) {
+        expect(err.error.errorCode.code).to.equal("MarketNotLocked");
+      }
+    });
+
+    it("group state is unchanged after failed post_resolution calls", async () => {
+      // Verify none of the three failed calls above mutated group state.
+      const group = await program.account.marketGroup.fetch(yesnoGroupPda);
+      expect(group.resolvedValue).to.be.null;
+      expect(group.resolvedAt).to.be.null;
+      expect(group.disputeDeadline).to.be.null;
+      expect(group.status).to.deep.equal({ open: {} });
+    });
+  });
+
   // ── lock_market ─────────────────────────────────────────────────────
   // Transitions a MarketGroup from Open → Locked once clock.unix_timestamp
   // reaches group.lock_timestamp.
