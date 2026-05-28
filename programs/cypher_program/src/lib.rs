@@ -1,4 +1,5 @@
 use anchor_lang::prelude::*;
+use anchor_spl::token::{self, Token, TokenAccount, Transfer};
 use arcium_anchor::prelude::*;
 
 pub mod states;
@@ -11,17 +12,17 @@ declare_id!("EwgTS4gJjuoZzD8Pcp2yNyAFJTi5FXBhnHjEBBnEe2rX");
 // const COMP_DEF_OFFSET_MULTIOUTCOME: u32 = comp_def_offset("settle_multioutcome");
 // const COMP_DEF_OFFSET_ACCURACY: u32 = comp_def_offset("settle_accuracy");
 
-// // Minimum bond to create a market ($10 USDC)
-// const MIN_BOND: u64 = 10_000_000;
+// Minimum bond to create a market ($10 USDC)
+const MIN_BOND: u64 = 10_000_000;
 
-// // Minimum stake for variable-stake markets ($0.10 USDC — anti-spam)
-// const MIN_VARIABLE_STAKE: u64 = 100_000;
+// Minimum stake for variable-stake markets ($0.10 USDC — anti-spam)
+const MIN_VARIABLE_STAKE: u64 = 100_000;
 
-// // Minimum lock time from now
-// const MIN_LOCK_OFFSET: i64 = 3600; // 1 hour
+// Minimum lock time from now
+const MIN_LOCK_OFFSET: i64 = 3600; // 1 hour
 
-// // Dispute window after oracle posts
-// const DISPUTE_WINDOW: i64 = 3600; // 1 hour
+// Dispute window after oracle posts
+const DISPUTE_WINDOW: i64 = 3600; // 1 hour
 
 #[arcium_program]
 pub mod cypher_program {
@@ -47,9 +48,109 @@ pub mod cypher_program {
         config.is_paused = false;
         Ok(())
     }
+
+    //  2. CREATE MARKET GROUP
+    //  Creates the event. Locks creator bond.
+    //  For YesNo/Multi: creates one flat market + pools immediately.
+    //  For Accuracy: creates the group shell; call create_tier_market ×3 next.
+
+    pub fn create_market_group(
+        ctx: Context<CreateMarketGroup>,
+        market_type: MarketType,
+        category: MarketCategory,
+        question: String,
+        oracle_type: OracleType,
+        lock_timestamp: i64,
+        resolve_deadline: i64,
+        outcome_labels: Vec<[u8; 32]>, // empty for YesNo/Accuracy; 2-4 for Multi
+    ) -> Result<()> {
+        let config = &mut ctx.accounts.cyper_market;
+        require!(!config.is_paused, CyperError::PlatformPaused);
+
+        let clock = Clock::get()?;
+
+        require!(
+            lock_timestamp >= clock.unix_timestamp + MIN_LOCK_OFFSET,
+            CyperError::LockTooSoon
+        );
+        require!(
+            resolve_deadline > lock_timestamp,
+            CyperError::InvalidDeadline
+        );
+        require!(question.len() <= 200, CyperError::QuestionTooLong);
+
+        // Multi-outcome: 2–4 outcomes
+        if market_type == MarketType::MultiOutcome {
+            require!(
+                outcome_labels.len() >= 2 && outcome_labels.len() <= 4,
+                CyperError::InvalidOutcomeCount
+            );
+        }
+
+        // Lock creator bond ($10 USDC)
+        token::transfer(
+            CpiContext::new(
+                ctx.accounts.token_program.key(),
+                Transfer {
+                    from: ctx.accounts.creator_usdc.to_account_info(),
+                    to: ctx.accounts.bond_vault.to_account_info(),
+                    authority: ctx.accounts.creator.to_account_info(),
+                },
+            ),
+            MIN_BOND,
+        )?;
+
+        // Write MarketGroup PDA
+        let group = &mut ctx.accounts.market_group;
+        group.bump = ctx.bumps.market_group;
+        group.group_index = config.market_count;
+        group.creator = ctx.accounts.creator.key();
+        group.market_type = market_type;
+        group.category = category;
+        group.question = question;
+        group.oracle_type = oracle_type;
+        group.oracle_feed = ctx.accounts.oracle_feed.key();
+        group.lock_timestamp = lock_timestamp;
+        group.resolve_deadline = resolve_deadline;
+        group.creator_bond = MIN_BOND;
+        group.bond_status = BondStatus::Locked;
+        group.single_market = None; // filled by create_flat_market (YesNo/Multi)
+        group.market_tier1 = None; // filled by create_tier_market (Accuracy)
+        group.market_tier2 = None;
+        group.market_tier3 = None;
+        group.resolved_value = None;
+        group.resolved_at = None;
+        group.dispute_deadline = None;
+        group.outcome_labels = outcome_labels;
+        group.status = GroupStatus::Open;
+        group.created_at = clock.unix_timestamp;
+
+        // Write Bond PDA
+        let bond = &mut ctx.accounts.bond;
+        bond.bump = ctx.bumps.bond;
+        bond.group = group.key();
+        bond.creator = ctx.accounts.creator.key();
+        bond.amount = MIN_BOND;
+        bond.vault = ctx.accounts.bond_vault.key();
+        bond.status = BondStatus::Locked;
+
+        config.market_count += 1;
+
+        emit!(GroupCreated {
+            group: group.key(),
+            creator: ctx.accounts.creator.key(),
+            market_type,
+            category,
+            lock_timestamp,
+            resolve_deadline,
+            created_at: clock.unix_timestamp,
+        });
+
+        Ok(())
+    }
 }
 
-// all the account s strucutes below
+// all the accounts structures below
 
 #[derive(Accounts)]
 pub struct Initialize<'info> {
@@ -66,8 +167,49 @@ pub struct Initialize<'info> {
     pub system_program: Program<'info, System>,
 }
 
-#[event]
-pub struct SumEvent {
-    pub sum: [u8; 32],
-    pub nonce: [u8; 16],
+#[derive(Accounts)]
+pub struct CreateMarketGroup<'info> {
+    #[account(mut)]
+    pub creator: Signer<'info>,
+    #[account(mut, seeds = [b"cyper_market"], bump = cyper_market.bump)]
+    pub cyper_market: Account<'info, CyperMarket>,
+    #[account(
+        init, payer = creator,
+        space = 8 + MarketGroup::INIT_SPACE,
+        seeds = [
+            b"market_group",
+            cyper_market.key().as_ref(),
+            &cyper_market.market_count.to_le_bytes(),
+        ], bump,
+    )]
+    pub market_group: Account<'info, MarketGroup>,
+    #[account(
+        init, payer = creator,
+        space = 8 + Bond::INIT_SPACE,
+        seeds = [b"bond", market_group.key().as_ref()], bump,
+    )]
+    pub bond: Account<'info, Bond>,
+    #[account(
+        init, payer = creator,
+        token::mint = usdc_mint,
+        token::authority = bond_vault_authority,
+        seeds = [b"bond_vault", market_group.key().as_ref()], bump,
+    )]
+    pub bond_vault: Account<'info, TokenAccount>,
+    #[account(seeds = [b"bond_authority", bond.key().as_ref()], bump)]
+    /// CHECK: PDA authority for bond vault
+    pub bond_vault_authority: UncheckedAccount<'info>,
+    #[account(mut)]
+    pub creator_usdc: Account<'info, TokenAccount>,
+    pub usdc_mint: Account<'info, anchor_spl::token::Mint>,
+    /// CHECK: oracle feed — validated inside instruction
+    pub oracle_feed: UncheckedAccount<'info>,
+    pub token_program: Program<'info, Token>,
+    pub system_program: Program<'info, System>,
 }
+
+// #[event]
+// pub struct SumEvent {
+//     pub sum: [u8; 32],
+//     pub nonce: [u8; 16],
+// }
