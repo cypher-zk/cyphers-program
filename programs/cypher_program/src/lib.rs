@@ -242,6 +242,226 @@ pub mod cypher_program {
 
         Ok(())
     }
+
+    //  3c. CREATE POOL
+    //  Creates the Pool PDA and its USDC vault.
+    //  Call once per pool after create_flat_market (YesNo/Multi) or create_tier_market (Accuracy).
+
+    pub fn create_pool(ctx: Context<CreatePool>, pool_index: u8, pool_type: PoolType) -> Result<()> {
+        let market = &mut ctx.accounts.market;
+        let pool = &mut ctx.accounts.pool;
+
+        pool.bump = ctx.bumps.pool;
+        pool.market = market.key();
+        pool.pool_index = pool_index;
+        pool.pool_type = pool_type;
+        pool.vault = ctx.accounts.pool_vault.key();
+        pool.participant_count = 0;
+        pool.total_staked = 0;
+        pool.acc_running_mean = None;
+        pool.acc_running_m2 = None;
+        pool.acc_locked_median_error = None;
+        pool.status = PoolStatus::Open;
+
+        market.pools.push(pool.key());
+
+        Ok(())
+    }
+
+    //  4a. PLACE BET — YesNo / MultiOutcome (variable stake)
+    //  User sends any USDC amount (above MIN_VARIABLE_STAKE).
+    //  Encrypted payload = { side: u8 } or { outcome_index: u8 }.
+    //  One bet per user per pool (enforced by PDA seeds).
+
+    pub fn place_bet(
+        ctx: Context<PlaceBet>,
+        pool_index: u8,
+        encrypted_payload: Vec<u8>, // Arcium-encrypted prediction
+        stake_amount: u64,          // user-chosen USDC stake (6 dp)
+    ) -> Result<()> {
+        let group = &ctx.accounts.market_group;
+        let market = &mut ctx.accounts.market;
+        let pool = &mut ctx.accounts.pool;
+        let clock = Clock::get()?;
+
+        require!(
+            !ctx.accounts.cyper_market.is_paused,
+            CyperError::PlatformPaused
+        );
+        require!(group.status == GroupStatus::Open, CyperError::MarketNotOpen);
+        require!(
+            clock.unix_timestamp < group.lock_timestamp,
+            CyperError::MarketLocked
+        );
+        require!(pool.status == PoolStatus::Open, CyperError::MarketNotOpen);
+        require!(stake_amount >= MIN_VARIABLE_STAKE, CyperError::StakeTooLow);
+        require!(
+            encrypted_payload.len() <= 256,
+            CyperError::InvalidPayloadSize
+        );
+
+        // validate pool_index per market type
+        match group.market_type {
+            MarketType::YesNo => require!(pool_index <= 1, CyperError::InvalidPoolIndex),
+            MarketType::MultiOutcome => require!(
+                pool_index < group.outcome_labels.len() as u8,
+                CyperError::InvalidPoolIndex
+            ),
+            MarketType::Accuracy => return Err(CyperError::InvalidPoolIndex.into()),
+        }
+
+        // Transfer user-chosen USDC amount to pool vault
+        token::transfer(
+            CpiContext::new(
+                ctx.accounts.token_program.key(),
+                Transfer {
+                    from: ctx.accounts.user_usdc.to_account_info(),
+                    to: ctx.accounts.pool_vault.to_account_info(),
+                    authority: ctx.accounts.user.to_account_info(),
+                },
+            ),
+            stake_amount,
+        )?;
+
+        // Create Position PDA (fails if already exists = one bet per user per pool)
+        let position = &mut ctx.accounts.position;
+        position.bump = ctx.bumps.position;
+        position.pool = pool.key();
+        position.market = market.key();
+        position.group = group.key();
+        position.user = ctx.accounts.user.key();
+        position.encrypted_payload = encrypted_payload;
+        position.stake = stake_amount; // actual variable amount
+        position.placed_at = clock.unix_timestamp;
+        position.payout = 0;
+        position.status = PositionStatus::Open;
+
+        // Update pool counters
+        pool.participant_count = pool
+            .participant_count
+            .checked_add(1)
+            .ok_or(CyperError::Overflow)?;
+        pool.total_staked = pool
+            .total_staked
+            .checked_add(stake_amount)
+            .ok_or(CyperError::Overflow)?;
+
+        // Update market totals
+        market.total_participants = market
+            .total_participants
+            .checked_add(1)
+            .ok_or(CyperError::Overflow)?;
+        market.total_volume = market
+            .total_volume
+            .checked_add(stake_amount)
+            .ok_or(CyperError::Overflow)?;
+
+        emit!(BetPlaced {
+            position: position.key(),
+            market: market.key(),
+            group: group.key(),
+            pool: pool.key(),
+            pool_index,
+            user: ctx.accounts.user.key(),
+            tier: market.tier,
+            stake: stake_amount, // amount is public — prediction stays private
+            placed_at: clock.unix_timestamp,
+        });
+
+        Ok(())
+    }
+
+    //  4b. PLACE BET — Accuracy (fixed stake per tier)
+    //  User pays exactly market.bet_size. No choice of amount.
+    //  Encrypted payload = { value: u64 } (prediction × 1000).
+
+    pub fn place_bet_accuracy(
+        ctx: Context<PlaceBetAccuracy>,
+        encrypted_payload: Vec<u8>,
+    ) -> Result<()> {
+        let group = &ctx.accounts.market_group;
+        let market = &mut ctx.accounts.market;
+        let pool = &mut ctx.accounts.pool;
+        let clock = Clock::get()?;
+
+        require!(
+            !ctx.accounts.cyper_market.is_paused,
+            CyperError::PlatformPaused
+        );
+        require!(group.status == GroupStatus::Open, CyperError::MarketNotOpen);
+        require!(
+            clock.unix_timestamp < group.lock_timestamp,
+            CyperError::MarketLocked
+        );
+        require!(pool.status == PoolStatus::Open, CyperError::MarketNotOpen);
+        require!(
+            group.market_type == MarketType::Accuracy,
+            CyperError::InvalidPoolIndex
+        );
+        require!(
+            encrypted_payload.len() <= 256,
+            CyperError::InvalidPayloadSize
+        );
+
+        // Fixed amount — exactly the tier's entry fee
+        let bet_size = market.bet_size;
+
+        token::transfer(
+            CpiContext::new(
+                ctx.accounts.token_program.key(),
+                Transfer {
+                    from: ctx.accounts.user_usdc.to_account_info(),
+                    to: ctx.accounts.pool_vault.to_account_info(),
+                    authority: ctx.accounts.user.to_account_info(),
+                },
+            ),
+            bet_size,
+        )?;
+
+        let position = &mut ctx.accounts.position;
+        position.bump = ctx.bumps.position;
+        position.pool = pool.key();
+        position.market = market.key();
+        position.group = group.key();
+        position.user = ctx.accounts.user.key();
+        position.encrypted_payload = encrypted_payload;
+        position.stake = bet_size; // fixed = tier entry fee
+        position.placed_at = clock.unix_timestamp;
+        position.payout = 0;
+        position.status = PositionStatus::Open;
+
+        pool.participant_count = pool
+            .participant_count
+            .checked_add(1)
+            .ok_or(CyperError::Overflow)?;
+        pool.total_staked = pool
+            .total_staked
+            .checked_add(bet_size)
+            .ok_or(CyperError::Overflow)?;
+
+        market.total_participants = market
+            .total_participants
+            .checked_add(1)
+            .ok_or(CyperError::Overflow)?;
+        market.total_volume = market
+            .total_volume
+            .checked_add(bet_size)
+            .ok_or(CyperError::Overflow)?;
+
+        emit!(BetPlaced {
+            position: position.key(),
+            market: market.key(),
+            group: group.key(),
+            pool: pool.key(),
+            pool_index: 0, // accuracy always pool_index = 0
+            user: ctx.accounts.user.key(),
+            tier: market.tier,
+            stake: bet_size,
+            placed_at: clock.unix_timestamp,
+        });
+
+        Ok(())
+    }
 }
 
 // all the accounts structures below
@@ -345,5 +565,122 @@ pub struct CreateTierMarket<'info> {
     )]
     pub market: Account<'info, Market>,
     pub usdc_mint: Account<'info, anchor_spl::token::Mint>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+#[instruction(pool_index: u8)]
+pub struct CreatePool<'info> {
+    #[account(mut)]
+    pub creator: Signer<'info>,
+    #[account(seeds = [b"cyper_market"], bump = cyper_market.bump)]
+    pub cyper_market: Account<'info, CyperMarket>,
+    #[account(
+        seeds = [b"market_group", cyper_market.key().as_ref(), &market_group.group_index.to_le_bytes()],
+        bump = market_group.bump, has_one = creator,
+    )]
+    pub market_group: Account<'info, MarketGroup>,
+    #[account(
+        mut,
+        constraint = market.group == market_group.key() @ CyperError::InvalidResolvedValue,
+    )]
+    pub market: Box<Account<'info, Market>>,
+    #[account(
+        init, payer = creator,
+        space = 8 + Pool::INIT_SPACE,
+        seeds = [b"pool", market.key().as_ref(), &[pool_index]], bump,
+    )]
+    pub pool: Box<Account<'info, Pool>>,
+    #[account(
+        init, payer = creator,
+        token::mint = usdc_mint,
+        token::authority = vault_authority,
+        seeds = [b"vault", pool.key().as_ref()], bump,
+    )]
+    pub pool_vault: Account<'info, TokenAccount>,
+    /// CHECK: PDA authority for pool vault — no data needed
+    #[account(seeds = [b"vault_authority", pool.key().as_ref()], bump)]
+    pub vault_authority: UncheckedAccount<'info>,
+    pub usdc_mint: Account<'info, anchor_spl::token::Mint>,
+    pub token_program: Program<'info, Token>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+#[instruction(pool_index: u8)]
+pub struct PlaceBet<'info> {
+    #[account(mut)]
+    pub user: Signer<'info>,
+    #[account(seeds = [b"cyper_market"], bump = cyper_market.bump)]
+    pub cyper_market: Account<'info, CyperMarket>,
+    #[account(
+        seeds = [b"market_group", cyper_market.key().as_ref(), &market_group.group_index.to_le_bytes()],
+        bump = market_group.bump,
+    )]
+    pub market_group: Box<Account<'info, MarketGroup>>,
+    #[account(
+        mut,
+        seeds = [b"market", market_group.key().as_ref(), &[0u8]], // flat market = tier byte 0
+        bump = market.bump,
+        constraint = market.group == market_group.key(),
+    )]
+    pub market: Box<Account<'info, Market>>,
+    #[account(
+        mut,
+        seeds = [b"pool", market.key().as_ref(), &[pool_index]],
+        bump = pool.bump,
+        constraint = pool.market == market.key(),
+    )]
+    pub pool: Box<Account<'info, Pool>>,
+    #[account(
+        init, payer = user,
+        space = 8 + Position::INIT_SPACE,
+        seeds = [b"position", pool.key().as_ref(), user.key().as_ref()], bump,
+    )]
+    pub position: Account<'info, Position>,
+    #[account(mut, address = pool.vault)]
+    pub pool_vault: Account<'info, TokenAccount>,
+    #[account(mut)]
+    pub user_usdc: Account<'info, TokenAccount>,
+    pub token_program: Program<'info, Token>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct PlaceBetAccuracy<'info> {
+    #[account(mut)]
+    pub user: Signer<'info>,
+    #[account(seeds = [b"cyper_market"], bump = cyper_market.bump)]
+    pub cyper_market: Account<'info, CyperMarket>,
+    #[account(
+        seeds = [b"market_group", cyper_market.key().as_ref(), &market_group.group_index.to_le_bytes()],
+        bump = market_group.bump,
+    )]
+    pub market_group: Box<Account<'info, MarketGroup>>,
+    #[account(
+        mut,
+        seeds = [b"market", market_group.key().as_ref(), &[market.tier as u8]],
+        bump = market.bump,
+        constraint = market.group == market_group.key(),
+    )]
+    pub market: Box<Account<'info, Market>>,
+    #[account(
+        mut,
+        seeds = [b"pool", market.key().as_ref(), &[0u8]], // accuracy = single pool, index 0
+        bump = pool.bump,
+        constraint = pool.market == market.key(),
+    )]
+    pub pool: Box<Account<'info, Pool>>,
+    #[account(
+        init, payer = user,
+        space = 8 + Position::INIT_SPACE,
+        seeds = [b"position", pool.key().as_ref(), user.key().as_ref()], bump,
+    )]
+    pub position: Account<'info, Position>,
+    #[account(mut, address = pool.vault)]
+    pub pool_vault: Account<'info, TokenAccount>,
+    #[account(mut)]
+    pub user_usdc: Account<'info, TokenAccount>,
+    pub token_program: Program<'info, Token>,
     pub system_program: Program<'info, System>,
 }

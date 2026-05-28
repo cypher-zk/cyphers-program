@@ -45,14 +45,14 @@ describe("CypherProgram", () => {
       usdcMint,
       provider.wallet.publicKey
     );
-    // $200 covers all test bonds (20 groups × $10)
+    // $500 covers all test bonds and bets across all suites
     await mintTo(
       provider.connection,
       payer,
       usdcMint,
       creatorUsdcAccount,
       provider.wallet.publicKey,
-      200_000_000
+      500_000_000
     );
     // Let the localnet validator produce fresh blocks after setup transactions
     // to avoid "Blockhash not found" on the first few RPC calls.
@@ -134,6 +134,67 @@ describe("CypherProgram", () => {
       program.programId
     );
     return pda;
+  }
+
+  function derivePoolPda(mktPda: PublicKey, poolIndex: number) {
+    const [pda] = PublicKey.findProgramAddressSync(
+      [Buffer.from("pool"), mktPda.toBuffer(), Buffer.from([poolIndex])],
+      program.programId
+    );
+    return pda;
+  }
+
+  function deriveVaultPda(pool: PublicKey) {
+    const [pda] = PublicKey.findProgramAddressSync(
+      [Buffer.from("vault"), pool.toBuffer()],
+      program.programId
+    );
+    return pda;
+  }
+
+  function deriveVaultAuthPda(pool: PublicKey) {
+    const [pda] = PublicKey.findProgramAddressSync(
+      [Buffer.from("vault_authority"), pool.toBuffer()],
+      program.programId
+    );
+    return pda;
+  }
+
+  function derivePositionPda(pool: PublicKey, user: PublicKey) {
+    const [pda] = PublicKey.findProgramAddressSync(
+      [Buffer.from("position"), pool.toBuffer(), user.toBuffer()],
+      program.programId
+    );
+    return pda;
+  }
+
+  async function createPool(
+    marketGroupPda: PublicKey,
+    mktPda: PublicKey,
+    poolIndex: number,
+    poolType: any
+  ): Promise<{ pool: PublicKey; vault: PublicKey }> {
+    const pool = derivePoolPda(mktPda, poolIndex);
+    const vault = deriveVaultPda(pool);
+    const auth = deriveVaultAuthPda(pool);
+
+    await program.methods
+      .createPool(poolIndex, poolType)
+      .accounts({
+        creator: provider.wallet.publicKey,
+        cyperMarket: cyperMarketPda,
+        marketGroup: marketGroupPda,
+        market: mktPda,
+        pool,
+        poolVault: vault,
+        vaultAuthority: auth,
+        usdcMint,
+        tokenProgram: TOKEN_PROGRAM_ID,
+        systemProgram: SystemProgram.programId,
+      })
+      .rpc({ commitment: "confirmed" });
+
+    return { pool, vault };
   }
 
   // ── initialize ──────────────────────────────────────────────────────
@@ -812,6 +873,543 @@ describe("CypherProgram", () => {
       } catch (err: any) {
         expect(err.error.errorCode.code).to.equal("ConstraintHasOne");
       }
+    });
+  });
+
+  // ── place_bet ───────────────────────────────────────────────────────
+  // Variable-stake bets on YesNo / MultiOutcome flat markets.
+  // Position PDA uniqueness enforces one bet per user per pool.
+
+  describe("place_bet", () => {
+    let yesnoGroupPda: PublicKey;
+    let flatMktPda: PublicKey;
+    let yesPool: PublicKey;
+    let noPool: PublicKey;
+    let yesVault: PublicKey;
+    let noVault: PublicKey;
+    let user2: Keypair;
+    let user2Usdc: PublicKey;
+
+    before(async () => {
+      ({ marketGroupPda: yesnoGroupPda } = await createMarketGroup(
+        { yesNo: {} },
+        { crypto: {} },
+        "Will BTC hit $150k in 2026?",
+        { creatorResolved: {} },
+        lockTs,
+        resolveDeadline,
+        []
+      ));
+
+      flatMktPda = marketPda(yesnoGroupPda, 0);
+      await program.methods
+        .createFlatMarket()
+        .accounts({
+          creator: provider.wallet.publicKey,
+          cyperMarket: cyperMarketPda,
+          marketGroup: yesnoGroupPda,
+          market: flatMktPda,
+          usdcMint,
+          systemProgram: SystemProgram.programId,
+        })
+        .rpc({ commitment: "confirmed" });
+
+      ({ pool: yesPool, vault: yesVault } = await createPool(
+        yesnoGroupPda,
+        flatMktPda,
+        0,
+        { yes: {} }
+      ));
+      ({ pool: noPool, vault: noVault } = await createPool(
+        yesnoGroupPda,
+        flatMktPda,
+        1,
+        { no: {} }
+      ));
+
+      // Second user for NO-side bet test
+      user2 = Keypair.generate();
+      const sig = await provider.connection.requestAirdrop(
+        user2.publicKey,
+        2e9
+      );
+      await provider.connection.confirmTransaction(sig, "confirmed");
+      user2Usdc = await createAccount(
+        provider.connection,
+        payer,
+        usdcMint,
+        user2.publicKey
+      );
+      await mintTo(
+        provider.connection,
+        payer,
+        usdcMint,
+        user2Usdc,
+        provider.wallet.publicKey,
+        50_000_000 // $50
+      );
+      // Let the validator produce fresh blocks after setup transactions
+      await new Promise((r) => setTimeout(r, 2000));
+    });
+
+    it("places a YES bet and records correct position + pool state", async () => {
+      const stakeAmount = 5_000_000; // $5
+      const positionPda = derivePositionPda(yesPool, provider.wallet.publicKey);
+
+      const vaultBefore = Number(
+        (await getAccount(provider.connection, yesVault)).amount
+      );
+
+      const sig = await program.methods
+        .placeBet(0, Buffer.from([1]), new anchor.BN(stakeAmount))
+        .accounts({
+          user: provider.wallet.publicKey,
+          cyperMarket: cyperMarketPda,
+          marketGroup: yesnoGroupPda,
+          market: flatMktPda,
+          pool: yesPool,
+          position: positionPda,
+          poolVault: yesVault,
+          userUsdc: creatorUsdcAccount,
+          tokenProgram: TOKEN_PROGRAM_ID,
+          systemProgram: SystemProgram.programId,
+        })
+        .rpc({ commitment: "confirmed" });
+
+      console.log("PlaceBet (YES) tx:", sig);
+
+      const position = await program.account.position.fetch(positionPda);
+      expect(position.user.toBase58()).to.equal(
+        provider.wallet.publicKey.toBase58()
+      );
+      expect(position.pool.toBase58()).to.equal(yesPool.toBase58());
+      expect(position.market.toBase58()).to.equal(flatMktPda.toBase58());
+      expect(position.stake.toNumber()).to.equal(stakeAmount);
+      expect(position.payout.toNumber()).to.equal(0);
+      expect(position.status).to.deep.equal({ open: {} });
+      expect(position.encryptedPayload).to.have.length(1);
+
+      const pool = await program.account.pool.fetch(yesPool);
+      expect(pool.participantCount).to.equal(1);
+      expect(pool.totalStaked.toNumber()).to.equal(stakeAmount);
+
+      const market = await program.account.market.fetch(flatMktPda);
+      expect(market.totalParticipants).to.equal(1);
+      expect(market.totalVolume.toNumber()).to.equal(stakeAmount);
+
+      const vaultAfter = Number(
+        (await getAccount(provider.connection, yesVault)).amount
+      );
+      expect(vaultAfter - vaultBefore).to.equal(stakeAmount);
+    });
+
+    it("places a NO bet with a second user and updates pool + market totals", async () => {
+      const stakeAmount = 10_000_000; // $10
+      const positionPda = derivePositionPda(noPool, user2.publicKey);
+
+      await program.methods
+        .placeBet(1, Buffer.from([0]), new anchor.BN(stakeAmount))
+        .accounts({
+          user: user2.publicKey,
+          cyperMarket: cyperMarketPda,
+          marketGroup: yesnoGroupPda,
+          market: flatMktPda,
+          pool: noPool,
+          position: positionPda,
+          poolVault: noVault,
+          userUsdc: user2Usdc,
+          tokenProgram: TOKEN_PROGRAM_ID,
+          systemProgram: SystemProgram.programId,
+        })
+        .signers([user2])
+        .rpc({ commitment: "confirmed" });
+
+      const noPoolAcc = await program.account.pool.fetch(noPool);
+      expect(noPoolAcc.participantCount).to.equal(1);
+      expect(noPoolAcc.totalStaked.toNumber()).to.equal(stakeAmount);
+
+      // Market totals should reflect both bets (5 + 10 = 15)
+      const market = await program.account.market.fetch(flatMktPda);
+      expect(market.totalParticipants).to.equal(2);
+      expect(market.totalVolume.toNumber()).to.equal(5_000_000 + stakeAmount);
+    });
+
+    it("rejects stake below minimum ($0.10)", async () => {
+      // Use noPool — user1 has not bet there yet so position PDA is fresh
+      const positionPda = derivePositionPda(noPool, provider.wallet.publicKey);
+      try {
+        await program.methods
+          .placeBet(1, Buffer.from([0]), new anchor.BN(50_000)) // $0.05 — below $0.10 min
+          .accounts({
+            user: provider.wallet.publicKey,
+            cyperMarket: cyperMarketPda,
+            marketGroup: yesnoGroupPda,
+            market: flatMktPda,
+            pool: noPool,
+            position: positionPda,
+            poolVault: noVault,
+            userUsdc: creatorUsdcAccount,
+            tokenProgram: TOKEN_PROGRAM_ID,
+            systemProgram: SystemProgram.programId,
+          })
+          .rpc();
+        expect.fail("Expected StakeTooLow error");
+      } catch (err: any) {
+        expect(err.error.errorCode.code).to.equal("StakeTooLow");
+      }
+    });
+
+    it("rejects encrypted payload larger than 256 bytes", async () => {
+      // noPool / user1 position is still un-initialised after the failed StakeTooLow tx
+      const positionPda = derivePositionPda(noPool, provider.wallet.publicKey);
+      try {
+        await program.methods
+          .placeBet(1, Buffer.alloc(257, 0xab), new anchor.BN(1_000_000))
+          .accounts({
+            user: provider.wallet.publicKey,
+            cyperMarket: cyperMarketPda,
+            marketGroup: yesnoGroupPda,
+            market: flatMktPda,
+            pool: noPool,
+            position: positionPda,
+            poolVault: noVault,
+            userUsdc: creatorUsdcAccount,
+            tokenProgram: TOKEN_PROGRAM_ID,
+            systemProgram: SystemProgram.programId,
+          })
+          .rpc();
+        expect.fail("Expected InvalidPayloadSize error");
+      } catch (err: any) {
+        expect(err.error.errorCode.code).to.equal("InvalidPayloadSize");
+      }
+    });
+
+    it("rejects a duplicate bet from the same user on the same pool", async () => {
+      // provider.wallet already placed a YES bet in the first test.
+      // Position PDA already exists → AccountAlreadyInitialized (or similar).
+      const positionPda = derivePositionPda(yesPool, provider.wallet.publicKey);
+
+      let succeeded = false;
+      try {
+        await program.methods
+          .placeBet(0, Buffer.from([1]), new anchor.BN(1_000_000))
+          .accounts({
+            user: provider.wallet.publicKey,
+            cyperMarket: cyperMarketPda,
+            marketGroup: yesnoGroupPda,
+            market: flatMktPda,
+            pool: yesPool,
+            position: positionPda,
+            poolVault: yesVault,
+            userUsdc: creatorUsdcAccount,
+            tokenProgram: TOKEN_PROGRAM_ID,
+            systemProgram: SystemProgram.programId,
+          })
+          .rpc({ skipPreflight: true, commitment: "confirmed" });
+        succeeded = true;
+      } catch {
+        // expected
+      }
+      expect(succeeded, "Duplicate bet must be rejected").to.be.false;
+
+      // YES pool participant count must remain unchanged at 1
+      const pool = await program.account.pool.fetch(yesPool);
+      expect(pool.participantCount).to.equal(1);
+    });
+  });
+
+  // ── place_bet_accuracy ──────────────────────────────────────────────
+  // Fixed-stake bets on Accuracy tier markets.
+  // Stake is always exactly market.bet_size; prediction stays encrypted.
+
+  describe("place_bet_accuracy", () => {
+    let accGroupPda: PublicKey;
+    let microMktPda: PublicKey;
+    let standardMktPda: PublicKey;
+    let whaleMktPda: PublicKey;
+    let microPool: PublicKey;
+    let standardPool: PublicKey;
+    let whalePool: PublicKey;
+    let microVault: PublicKey;
+    let standardVault: PublicKey;
+    let whaleVault: PublicKey;
+    // For wrong-market-type error test
+    let yesnoErrGroupPda: PublicKey;
+    let flatErrMktPda: PublicKey;
+    let errPool: PublicKey;
+    let errVault: PublicKey;
+
+    before(async () => {
+      // Accuracy group: 3 tier markets + one Accuracy pool per market
+      ({ marketGroupPda: accGroupPda } = await createMarketGroup(
+        { accuracy: {} },
+        { economy: {} },
+        "What will BTC price be on Jul 1 2026?",
+        { pyth: {} },
+        lockTs,
+        resolveDeadline,
+        []
+      ));
+
+      microMktPda = marketPda(accGroupPda, 0);
+      standardMktPda = marketPda(accGroupPda, 1);
+      whaleMktPda = marketPda(accGroupPda, 2);
+
+      for (const [mktPda, tier] of [
+        [microMktPda, { micro: {} }],
+        [standardMktPda, { standard: {} }],
+        [whaleMktPda, { whale: {} }],
+      ] as [PublicKey, any][]) {
+        await program.methods
+          .createTierMarket(tier)
+          .accounts({
+            creator: provider.wallet.publicKey,
+            cyperMarket: cyperMarketPda,
+            marketGroup: accGroupPda,
+            market: mktPda,
+            usdcMint,
+            systemProgram: SystemProgram.programId,
+          })
+          .rpc({ commitment: "confirmed" });
+      }
+
+      ({ pool: microPool, vault: microVault } = await createPool(
+        accGroupPda,
+        microMktPda,
+        0,
+        { accuracy: {} }
+      ));
+      ({ pool: standardPool, vault: standardVault } = await createPool(
+        accGroupPda,
+        standardMktPda,
+        0,
+        { accuracy: {} }
+      ));
+      ({ pool: whalePool, vault: whaleVault } = await createPool(
+        accGroupPda,
+        whaleMktPda,
+        0,
+        { accuracy: {} }
+      ));
+
+      // YesNo group + pool used for the "wrong market type" error test
+      ({ marketGroupPda: yesnoErrGroupPda } = await createMarketGroup(
+        { yesNo: {} },
+        { crypto: {} },
+        "Will ETH hit $10k in 2026?",
+        { creatorResolved: {} },
+        lockTs,
+        resolveDeadline,
+        []
+      ));
+      flatErrMktPda = marketPda(yesnoErrGroupPda, 0);
+      await program.methods
+        .createFlatMarket()
+        .accounts({
+          creator: provider.wallet.publicKey,
+          cyperMarket: cyperMarketPda,
+          marketGroup: yesnoErrGroupPda,
+          market: flatErrMktPda,
+          usdcMint,
+          systemProgram: SystemProgram.programId,
+        })
+        .rpc({ commitment: "confirmed" });
+      ({ pool: errPool, vault: errVault } = await createPool(
+        yesnoErrGroupPda,
+        flatErrMktPda,
+        0,
+        { yes: {} }
+      ));
+    });
+
+    it("places a Micro accuracy bet ($1 fixed stake)", async () => {
+      const positionPda = derivePositionPda(microPool, provider.wallet.publicKey);
+      const vaultBefore = Number(
+        (await getAccount(provider.connection, microVault)).amount
+      );
+
+      const sig = await program.methods
+        .placeBetAccuracy(Buffer.from([42]))
+        .accounts({
+          user: provider.wallet.publicKey,
+          cyperMarket: cyperMarketPda,
+          marketGroup: accGroupPda,
+          market: microMktPda,
+          pool: microPool,
+          position: positionPda,
+          poolVault: microVault,
+          userUsdc: creatorUsdcAccount,
+          tokenProgram: TOKEN_PROGRAM_ID,
+          systemProgram: SystemProgram.programId,
+        })
+        .rpc({ commitment: "confirmed" });
+
+      console.log("PlaceBetAccuracy (Micro) tx:", sig);
+
+      const position = await program.account.position.fetch(positionPda);
+      expect(position.stake.toNumber()).to.equal(1_000_000); // $1 fixed
+      expect(position.status).to.deep.equal({ open: {} });
+      expect(position.payout.toNumber()).to.equal(0);
+
+      const pool = await program.account.pool.fetch(microPool);
+      expect(pool.participantCount).to.equal(1);
+      expect(pool.totalStaked.toNumber()).to.equal(1_000_000);
+
+      const vaultAfter = Number(
+        (await getAccount(provider.connection, microVault)).amount
+      );
+      expect(vaultAfter - vaultBefore).to.equal(1_000_000);
+    });
+
+    it("places a Standard accuracy bet ($10 fixed stake)", async () => {
+      const positionPda = derivePositionPda(
+        standardPool,
+        provider.wallet.publicKey
+      );
+
+      await program.methods
+        .placeBetAccuracy(Buffer.from([99]))
+        .accounts({
+          user: provider.wallet.publicKey,
+          cyperMarket: cyperMarketPda,
+          marketGroup: accGroupPda,
+          market: standardMktPda,
+          pool: standardPool,
+          position: positionPda,
+          poolVault: standardVault,
+          userUsdc: creatorUsdcAccount,
+          tokenProgram: TOKEN_PROGRAM_ID,
+          systemProgram: SystemProgram.programId,
+        })
+        .rpc({ commitment: "confirmed" });
+
+      const position = await program.account.position.fetch(positionPda);
+      expect(position.stake.toNumber()).to.equal(10_000_000); // $10 fixed
+
+      const pool = await program.account.pool.fetch(standardPool);
+      expect(pool.participantCount).to.equal(1);
+      expect(pool.totalStaked.toNumber()).to.equal(10_000_000);
+    });
+
+    it("places a Whale accuracy bet ($100 fixed stake)", async () => {
+      const positionPda = derivePositionPda(
+        whalePool,
+        provider.wallet.publicKey
+      );
+
+      await program.methods
+        .placeBetAccuracy(Buffer.from([200]))
+        .accounts({
+          user: provider.wallet.publicKey,
+          cyperMarket: cyperMarketPda,
+          marketGroup: accGroupPda,
+          market: whaleMktPda,
+          pool: whalePool,
+          position: positionPda,
+          poolVault: whaleVault,
+          userUsdc: creatorUsdcAccount,
+          tokenProgram: TOKEN_PROGRAM_ID,
+          systemProgram: SystemProgram.programId,
+        })
+        .rpc({ commitment: "confirmed" });
+
+      const position = await program.account.position.fetch(positionPda);
+      expect(position.stake.toNumber()).to.equal(100_000_000); // $100 fixed
+
+      const pool = await program.account.pool.fetch(whalePool);
+      expect(pool.participantCount).to.equal(1);
+      expect(pool.totalStaked.toNumber()).to.equal(100_000_000);
+    });
+
+    it("rejects place_bet_accuracy on a non-Accuracy market type", async () => {
+      // flatErrMktPda is a YesNo market — instruction must reject with InvalidPoolIndex
+      const positionPda = derivePositionPda(errPool, provider.wallet.publicKey);
+      try {
+        await program.methods
+          .placeBetAccuracy(Buffer.from([1]))
+          .accounts({
+            user: provider.wallet.publicKey,
+            cyperMarket: cyperMarketPda,
+            marketGroup: yesnoErrGroupPda,
+            market: flatErrMktPda,
+            pool: errPool,
+            position: positionPda,
+            poolVault: errVault,
+            userUsdc: creatorUsdcAccount,
+            tokenProgram: TOKEN_PROGRAM_ID,
+            systemProgram: SystemProgram.programId,
+          })
+          .rpc();
+        expect.fail("Expected InvalidPoolIndex error");
+      } catch (err: any) {
+        expect(err.error.errorCode.code).to.equal("InvalidPoolIndex");
+      }
+    });
+
+    it("rejects encrypted payload larger than 256 bytes", async () => {
+      // Use a fresh signer so the position PDA on microPool is uninitialised.
+      // The payload check fires before any USDC transfer, so no USDC is needed.
+      const freshUser = Keypair.generate();
+      const airdropSig = await provider.connection.requestAirdrop(
+        freshUser.publicKey,
+        2e9 // SOL for rent
+      );
+      await provider.connection.confirmTransaction(airdropSig, "confirmed");
+
+      const positionPda = derivePositionPda(microPool, freshUser.publicKey);
+      try {
+        await program.methods
+          .placeBetAccuracy(Buffer.alloc(257, 0xcd))
+          .accounts({
+            user: freshUser.publicKey,
+            cyperMarket: cyperMarketPda,
+            marketGroup: accGroupPda,
+            market: microMktPda,
+            pool: microPool,
+            position: positionPda,
+            poolVault: microVault,
+            userUsdc: creatorUsdcAccount, // never reached — payload check fires first
+            tokenProgram: TOKEN_PROGRAM_ID,
+            systemProgram: SystemProgram.programId,
+          })
+          .signers([freshUser])
+          .rpc();
+        expect.fail("Expected InvalidPayloadSize error");
+      } catch (err: any) {
+        expect(err.error.errorCode.code).to.equal("InvalidPayloadSize");
+      }
+    });
+
+    it("rejects a duplicate accuracy bet from the same user on the same pool", async () => {
+      // provider.wallet already placed a Micro bet in the first accuracy test.
+      const positionPda = derivePositionPda(microPool, provider.wallet.publicKey);
+
+      let succeeded = false;
+      try {
+        await program.methods
+          .placeBetAccuracy(Buffer.from([1]))
+          .accounts({
+            user: provider.wallet.publicKey,
+            cyperMarket: cyperMarketPda,
+            marketGroup: accGroupPda,
+            market: microMktPda,
+            pool: microPool,
+            position: positionPda,
+            poolVault: microVault,
+            userUsdc: creatorUsdcAccount,
+            tokenProgram: TOKEN_PROGRAM_ID,
+            systemProgram: SystemProgram.programId,
+          })
+          .rpc({ skipPreflight: true, commitment: "confirmed" });
+        succeeded = true;
+      } catch {
+        // expected
+      }
+      expect(succeeded, "Duplicate accuracy bet must be rejected").to.be.false;
+
+      // Micro pool participant count must remain unchanged at 1
+      const pool = await program.account.pool.fetch(microPool);
+      expect(pool.participantCount).to.equal(1);
     });
   });
 });
