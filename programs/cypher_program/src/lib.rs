@@ -247,7 +247,11 @@ pub mod cypher_program {
     //  Creates the Pool PDA and its USDC vault.
     //  Call once per pool after create_flat_market (YesNo/Multi) or create_tier_market (Accuracy).
 
-    pub fn create_pool(ctx: Context<CreatePool>, pool_index: u8, pool_type: PoolType) -> Result<()> {
+    pub fn create_pool(
+        ctx: Context<CreatePool>,
+        pool_index: u8,
+        pool_type: PoolType,
+    ) -> Result<()> {
         let market = &mut ctx.accounts.market;
         let pool = &mut ctx.accounts.pool;
 
@@ -458,6 +462,35 @@ pub mod cypher_program {
             tier: market.tier,
             stake: bet_size,
             placed_at: clock.unix_timestamp,
+        });
+
+        Ok(())
+    }
+
+    //  5. LOCK MARKET
+    //  Permissionless — anyone can call after lock_timestamp.
+    //  Stops new bets.
+
+    pub fn lock_market(ctx: Context<LockMarket>) -> Result<()> {
+        let group = &mut ctx.accounts.market_group;
+        let clock = Clock::get()?;
+
+        require!(group.status == GroupStatus::Open, CyperError::MarketNotOpen);
+        require!(
+            clock.unix_timestamp >= group.lock_timestamp,
+            CyperError::LockTooSoon
+        );
+
+        group.status = GroupStatus::Locked;
+
+        emit!(GroupLocked {
+            group: group.key(),
+            locked_at: clock.unix_timestamp,
+            total_participants: ctx
+                .accounts
+                .market_ref
+                .as_ref()
+                .map_or(0, |m| m.total_participants),
         });
 
         Ok(())
@@ -683,4 +716,18 @@ pub struct PlaceBetAccuracy<'info> {
     pub user_usdc: Account<'info, TokenAccount>,
     pub token_program: Program<'info, Token>,
     pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct LockMarket<'info> {
+    #[account(
+        mut,
+        seeds = [b"market_group", cyper_market.key().as_ref(), &market_group.group_index.to_le_bytes()],
+        bump = market_group.bump,
+    )]
+    pub market_group: Account<'info, MarketGroup>,
+    #[account(seeds = [b"cyper_market"], bump = cyper_market.bump)]
+    pub cyper_market: Account<'info, CyperMarket>,
+    // any market reference for participant count (optional)
+    pub market_ref: Option<Account<'info, Market>>,
 }

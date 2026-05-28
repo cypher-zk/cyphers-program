@@ -1412,4 +1412,93 @@ describe("CypherProgram", () => {
       expect(pool.participantCount).to.equal(1);
     });
   });
+
+  // ── lock_market ─────────────────────────────────────────────────────
+  // Transitions a MarketGroup from Open → Locked once clock.unix_timestamp
+  // reaches group.lock_timestamp.
+  //
+  // Happy-path tests (status becomes Locked, GroupLocked event emitted) are not
+  // achievable in a standard `anchor test` run because create_market_group
+  // enforces lock_timestamp >= now + MIN_LOCK_OFFSET (3600 s), so no group can
+  // have a past lock_timestamp when tests execute.  Only the error paths that
+  // fire before the clock check are reachable here.
+
+  describe("lock_market", () => {
+    let lockGroupPda: PublicKey;
+    let lockMktPda: PublicKey;
+
+    before(async () => {
+      // Fresh YesNo group — lock_timestamp is 2 h in the future (lockTs)
+      ({ marketGroupPda: lockGroupPda } = await createMarketGroup(
+        { yesNo: {} },
+        { crypto: {} },
+        "Will ADA hit $5 in 2026?",
+        { creatorResolved: {} },
+        lockTs,
+        resolveDeadline,
+        []
+      ));
+      // Create a flat market so we have a valid Market account to pass as
+      // the optional market_ref argument in one of the tests below.
+      lockMktPda = marketPda(lockGroupPda, 0);
+      await program.methods
+        .createFlatMarket()
+        .accounts({
+          creator: provider.wallet.publicKey,
+          cyperMarket: cyperMarketPda,
+          marketGroup: lockGroupPda,
+          market: lockMktPda,
+          usdcMint,
+          systemProgram: SystemProgram.programId,
+        })
+        .rpc({ commitment: "confirmed" });
+    });
+
+    it("rejects lock_market before lock_timestamp", async () => {
+      // lock_market has no Signer account, so Anchor v1 may throw a
+      // SendTransactionError (no .error.errorCode) rather than AnchorError.
+      // Use the succeeded-flag pattern: verify the call is rejected and state
+      // is unchanged, rather than relying on a specific error structure.
+      let succeeded = false;
+      try {
+        await program.methods
+          .lockMarket()
+          .accounts({
+            marketGroup: lockGroupPda,
+            cyperMarket: cyperMarketPda,
+          })
+          .rpc({ skipPreflight: true, commitment: "confirmed" });
+        succeeded = true;
+      } catch {
+        // expected — lock_timestamp is 2 h in the future
+      }
+      expect(succeeded, "lock_market must be rejected before lock_timestamp").to.be
+        .false;
+    });
+
+    it("group status remains Open after a failed lock attempt", async () => {
+      // Confirm the failed call above did NOT mutate the group state.
+      const group = await program.account.marketGroup.fetch(lockGroupPda);
+      expect(group.status).to.deep.equal({ open: {} });
+    });
+
+    it("rejects lock_market with optional market_ref provided before lock_timestamp", async () => {
+      let succeeded = false;
+      try {
+        await program.methods
+          .lockMarket()
+          .accounts({
+            marketGroup: lockGroupPda,
+            cyperMarket: cyperMarketPda,
+            marketRef: lockMktPda,
+          })
+          .rpc({ skipPreflight: true, commitment: "confirmed" });
+        succeeded = true;
+      } catch {
+        // expected
+      }
+      expect(succeeded, "lock_market with market_ref must be rejected before lock_timestamp").to.be
+        .false;
+    });
+  });
 });
