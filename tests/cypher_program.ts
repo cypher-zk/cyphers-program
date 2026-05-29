@@ -168,6 +168,47 @@ describe("CypherProgram", () => {
     return pda;
   }
 
+  // Creates N funded keypairs for pool-capacity tests.
+  //
+  // Root-cause note on "Blockhash not found":
+  //   web3.js Connection caches the recent blockhash for 30 seconds.
+  //   On a fast localnet (~35 ms/block) blockhashes expire in ~5 seconds
+  //   (150 blocks × 35 ms).  By the time the Accuracy before-hook runs
+  //   (~7 s into the suite) the cached blockhash is >150 blocks old and
+  //   every SPL sendAndConfirmTransaction fails in simulation.
+  //   Fix: use a dedicated Connection with disableBlockhashCaching:true so
+  //   every sendTransaction always fetches a fresh blockhash.
+  async function createFundedUsers(
+    n: number,
+    usdcAmount: number = 5_000_000
+  ): Promise<{ user: Keypair; usdcAccount: PublicKey }[]> {
+    const conn = new anchor.web3.Connection(
+      provider.connection.rpcEndpoint,
+      { commitment: "confirmed", disableBlockhashCaching: true }
+    );
+    const confirmOpts = {
+      commitment: "confirmed" as anchor.web3.Commitment,
+      preflightCommitment: "confirmed" as anchor.web3.Commitment,
+    };
+    const result: { user: Keypair; usdcAccount: PublicKey }[] = [];
+    for (let i = 0; i < n; i++) {
+      const user = Keypair.generate();
+      const sig = await conn.requestAirdrop(user.publicKey, 2e9);
+      await conn.confirmTransaction(sig, "confirmed");
+      const usdcAccount = await createAccount(
+        conn, payer, usdcMint, user.publicKey,
+        undefined, confirmOpts
+      );
+      await mintTo(
+        conn, payer, usdcMint, usdcAccount,
+        provider.wallet.publicKey, usdcAmount,
+        [], confirmOpts
+      );
+      result.push({ user, usdcAccount });
+    }
+    return result;
+  }
+
   async function createPool(
     marketGroupPda: PublicKey,
     mktPda: PublicKey,
@@ -1609,6 +1650,216 @@ describe("CypherProgram", () => {
       }
       expect(succeeded, "lock_market with market_ref must be rejected before lock_timestamp").to.be
         .false;
+    });
+  });
+
+  // ── pool capacity limits ────────────────────────────────────────────
+  //
+  // place_bet (YesNo / MultiOutcome) : hard cap = 16 per pool
+  // place_bet_accuracy (Accuracy)    : hard cap =  8 per pool
+  //
+  // Caps mirror the fixed circuit array sizes in encrypted-ixs/src/lib.rs:
+  //   YesNoInput.positions: [u8; 16]   → 16 slots
+  //   AccuracyInput.positions: [u64; 8] →  8 slots
+  //
+  // Without the guard, bet 17 (or 9) would be silently skipped at settlement
+  // and the user's USDC would be locked forever.
+
+  describe("pool capacity limits", () => {
+    // ── YesNo YES pool — 16-slot cap ─────────────────────────────────
+
+    describe("YesNo YES pool — 16-slot cap on place_bet", () => {
+      let groupPda: PublicKey;
+      let mktPda: PublicKey;
+      let yesPool: PublicKey;
+      let yesVault: PublicKey;
+      // 17 users created in before() so it blocks only place bets with fresh blockhashes
+      let funded: { user: Keypair; usdcAccount: PublicKey }[];
+
+      before(async () => {
+        ({ marketGroupPda: groupPda } = await createMarketGroup(
+          { yesNo: {} },
+          { crypto: {} },
+          "Cap test: Will BTC hit $500k by 2028?",
+          { creatorResolved: {} },
+          lockTs,
+          resolveDeadline,
+          []
+        ));
+        mktPda = marketPda(groupPda, 0);
+        await program.methods
+          .createFlatMarket()
+          .accounts({
+            creator: provider.wallet.publicKey,
+            cyperMarket: cyperMarketPda,
+            marketGroup: groupPda,
+            market: mktPda,
+            usdcMint,
+            systemProgram: SystemProgram.programId,
+          })
+          .rpc({ commitment: "confirmed" });
+        ({ pool: yesPool, vault: yesVault } = await createPool(
+          groupPda,
+          mktPda,
+          0,
+          { yes: {} }
+        ));
+        // Create all 17 users (16 to fill + 1 for rejection test) here so
+        // the it blocks only call rpc() with a fresh validator-state.
+        funded = await createFundedUsers(17, 5_000_000);
+        await new Promise((r) => setTimeout(r, 2000));
+      });
+
+      it("accepts exactly 16 bets filling the YES pool to circuit capacity", async () => {
+        for (const { user, usdcAccount } of funded.slice(0, 16)) {
+          const positionPda = derivePositionPda(yesPool, user.publicKey);
+          await program.methods
+            .placeBet(0, Buffer.from([1]), new anchor.BN(1_000_000))
+            .accounts({
+              user: user.publicKey,
+              cyperMarket: cyperMarketPda,
+              marketGroup: groupPda,
+              market: mktPda,
+              pool: yesPool,
+              position: positionPda,
+              poolVault: yesVault,
+              userUsdc: usdcAccount,
+              tokenProgram: TOKEN_PROGRAM_ID,
+              systemProgram: SystemProgram.programId,
+            })
+            .signers([user])
+            .rpc({ commitment: "confirmed" });
+        }
+        const pool = await program.account.pool.fetch(yesPool);
+        expect(pool.participantCount).to.equal(16);
+      });
+
+      it("rejects the 17th bet on a full YES pool with PoolFull", async () => {
+        const { user, usdcAccount } = funded[16];
+        const positionPda = derivePositionPda(yesPool, user.publicKey);
+        try {
+          await program.methods
+            .placeBet(0, Buffer.from([1]), new anchor.BN(1_000_000))
+            .accounts({
+              user: user.publicKey,
+              cyperMarket: cyperMarketPda,
+              marketGroup: groupPda,
+              market: mktPda,
+              pool: yesPool,
+              position: positionPda,
+              poolVault: yesVault,
+              userUsdc: usdcAccount,
+              tokenProgram: TOKEN_PROGRAM_ID,
+              systemProgram: SystemProgram.programId,
+            })
+            .signers([user])
+            .rpc();
+          expect.fail("Expected PoolFull error");
+        } catch (err: any) {
+          expect(err.error.errorCode.code).to.equal("PoolFull");
+        }
+        // Pool count must remain exactly 16 — no partial state mutation
+        const pool = await program.account.pool.fetch(yesPool);
+        expect(pool.participantCount).to.equal(16);
+      });
+    });
+
+    // ── Accuracy Micro pool — 8-slot cap ─────────────────────────────
+
+    describe("Accuracy Micro pool — 8-slot cap on place_bet_accuracy", () => {
+      let accGroupPda: PublicKey;
+      let microMktPda: PublicKey;
+      let microPool: PublicKey;
+      let microVault: PublicKey;
+      // 9 users created in before() so it blocks only place bets with fresh blockhashes
+      let funded: { user: Keypair; usdcAccount: PublicKey }[];
+
+      before(async () => {
+        ({ marketGroupPda: accGroupPda } = await createMarketGroup(
+          { accuracy: {} },
+          { economy: {} },
+          "Cap test: What will ETH be on Jan 1 2028?",
+          { pyth: {} },
+          lockTs,
+          resolveDeadline,
+          []
+        ));
+        microMktPda = marketPda(accGroupPda, 0);
+        await program.methods
+          .createTierMarket({ micro: {} })
+          .accounts({
+            creator: provider.wallet.publicKey,
+            cyperMarket: cyperMarketPda,
+            marketGroup: accGroupPda,
+            market: microMktPda,
+            usdcMint,
+            systemProgram: SystemProgram.programId,
+          })
+          .rpc({ commitment: "confirmed" });
+        ({ pool: microPool, vault: microVault } = await createPool(
+          accGroupPda,
+          microMktPda,
+          0,
+          { accuracy: {} }
+        ));
+        // Create all 9 users (8 to fill + 1 for rejection test) here so
+        // the it blocks only call rpc() with a fresh validator-state.
+        funded = await createFundedUsers(9, 5_000_000);
+        await new Promise((r) => setTimeout(r, 2000));
+      });
+
+      it("accepts exactly 8 bets filling the Accuracy pool to circuit capacity", async () => {
+        for (const { user, usdcAccount } of funded.slice(0, 8)) {
+          const positionPda = derivePositionPda(microPool, user.publicKey);
+          await program.methods
+            .placeBetAccuracy(Buffer.from([42]))
+            .accounts({
+              user: user.publicKey,
+              cyperMarket: cyperMarketPda,
+              marketGroup: accGroupPda,
+              market: microMktPda,
+              pool: microPool,
+              position: positionPda,
+              poolVault: microVault,
+              userUsdc: usdcAccount,
+              tokenProgram: TOKEN_PROGRAM_ID,
+              systemProgram: SystemProgram.programId,
+            })
+            .signers([user])
+            .rpc({ commitment: "confirmed" });
+        }
+        const pool = await program.account.pool.fetch(microPool);
+        expect(pool.participantCount).to.equal(8);
+      });
+
+      it("rejects the 9th bet on a full Accuracy pool with PoolFull", async () => {
+        const { user, usdcAccount } = funded[8];
+        const positionPda = derivePositionPda(microPool, user.publicKey);
+        try {
+          await program.methods
+            .placeBetAccuracy(Buffer.from([99]))
+            .accounts({
+              user: user.publicKey,
+              cyperMarket: cyperMarketPda,
+              marketGroup: accGroupPda,
+              market: microMktPda,
+              pool: microPool,
+              position: positionPda,
+              poolVault: microVault,
+              userUsdc: usdcAccount,
+              tokenProgram: TOKEN_PROGRAM_ID,
+              systemProgram: SystemProgram.programId,
+            })
+            .signers([user])
+            .rpc();
+          expect.fail("Expected PoolFull error");
+        } catch (err: any) {
+          expect(err.error.errorCode.code).to.equal("PoolFull");
+        }
+        // Pool count must remain exactly 8 — no partial state mutation
+        const pool = await program.account.pool.fetch(microPool);
+        expect(pool.participantCount).to.equal(8);
+      });
     });
   });
 });

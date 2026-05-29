@@ -513,6 +513,9 @@ pub enum CyperError {
     #[msg("Encrypted payload exceeds maximum size of 256 bytes")]
     InvalidPayloadSize,
 
+    #[msg("Pool has reached maximum participant capacity")]
+    PoolFull,
+
     // ── resolution ──
     #[msg("Market is not in locked status")]
     MarketNotLocked,

@@ -304,6 +304,10 @@ pub mod cypher_program {
             CyperError::InvalidPayloadSize
         );
 
+        // Pool capacity guard — circuit arrays are fixed at 16 slots for YesNo/MultiOutcome.
+        // Without this, bets beyond slot 16 are silently ignored at settlement and USDC is locked.
+        require!(pool.participant_count < 16, CyperError::PoolFull);
+
         // validate pool_index per market type
         match group.market_type {
             MarketType::YesNo => require!(pool_index <= 1, CyperError::InvalidPoolIndex),
@@ -406,6 +410,10 @@ pub mod cypher_program {
             encrypted_payload.len() <= 256,
             CyperError::InvalidPayloadSize
         );
+
+        // Pool capacity guard — circuit array is fixed at 8 slots for Accuracy.
+        // Without this, bets beyond slot 8 are silently ignored at settlement and USDC is locked.
+        require!(pool.participant_count < 8, CyperError::PoolFull);
 
         // Fixed amount — exactly the tier's entry fee
         let bet_size = market.bet_size;
