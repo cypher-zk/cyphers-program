@@ -10,6 +10,24 @@ import {
   TOKEN_PROGRAM_ID,
 } from "@solana/spl-token";
 import { expect } from "chai";
+import { randomBytes } from "crypto";
+import * as fs from "fs";
+import * as os from "os";
+import {
+  getArciumEnv,
+  getCompDefAccOffset,
+  getArciumAccountBaseSeed,
+  getArciumProgramId,
+  getArciumProgram,
+  uploadCircuit,
+  getMXEAccAddress,
+  getMempoolAccAddress,
+  getCompDefAccAddress,
+  getExecutingPoolAccAddress,
+  getComputationAccAddress,
+  getClusterAccAddress,
+  getLookupTableAddress,
+} from "@arcium-hq/client";
 
 describe("CypherProgram", () => {
   // Use disableBlockhashCaching to avoid "Blockhash not found" errors on fast
@@ -30,6 +48,9 @@ describe("CypherProgram", () => {
     [Buffer.from("cyper_market")],
     program.programId
   );
+
+  const arciumProgram = getArciumProgram(provider as anchor.AnchorProvider);
+  const arciumEnv = getArciumEnv();
 
   const payer = (provider.wallet as anchor.Wallet).payer;
   const oracleFeed = Keypair.generate().publicKey;
@@ -1676,14 +1697,14 @@ describe("CypherProgram", () => {
   // and the user's USDC would be locked forever.
 
   describe("pool capacity limits", () => {
-    // ── YesNo YES pool — 16-slot cap ─────────────────────────────────
+    // ── YesNo YES pool — 8-slot cap ──────────────────────────────────
 
-    describe("YesNo YES pool — 16-slot cap on place_bet", () => {
+    describe("YesNo YES pool — 8-slot cap on place_bet", () => {
       let groupPda: PublicKey;
       let mktPda: PublicKey;
       let yesPool: PublicKey;
       let yesVault: PublicKey;
-      // 17 users created in before() so it blocks only place bets with fresh blockhashes
+      // 9 users created in before() so it blocks only place bets with fresh blockhashes
       let funded: { user: Keypair; usdcAccount: PublicKey }[];
 
       before(async () => {
@@ -1714,14 +1735,14 @@ describe("CypherProgram", () => {
           0,
           { yes: {} }
         ));
-        // Create all 17 users (16 to fill + 1 for rejection test) here so
+        // Create all 9 users (8 to fill + 1 for rejection test) here so
         // the it blocks only call rpc() with a fresh validator-state.
-        funded = await createFundedUsers(17, 5_000_000);
+        funded = await createFundedUsers(9, 5_000_000);
         await new Promise((r) => setTimeout(r, 2000));
       });
 
-      it("accepts exactly 16 bets filling the YES pool to circuit capacity", async () => {
-        for (const { user, usdcAccount } of funded.slice(0, 16)) {
+      it("accepts exactly 8 bets filling the YES pool to circuit capacity", async () => {
+        for (const { user, usdcAccount } of funded.slice(0, 8)) {
           const positionPda = derivePositionPda(yesPool, user.publicKey);
           await program.methods
             .placeBet(0, Buffer.from([1]), new anchor.BN(1_000_000))
@@ -1741,11 +1762,11 @@ describe("CypherProgram", () => {
             .rpc({ commitment: "confirmed" });
         }
         const pool = await program.account.pool.fetch(yesPool);
-        expect(pool.participantCount).to.equal(16);
+        expect(pool.participantCount).to.equal(8);
       });
 
-      it("rejects the 17th bet on a full YES pool with PoolFull", async () => {
-        const { user, usdcAccount } = funded[16];
+      it("rejects the 9th bet on a full YES pool with PoolFull", async () => {
+        const { user, usdcAccount } = funded[8];
         const positionPda = derivePositionPda(yesPool, user.publicKey);
         try {
           await program.methods
@@ -1768,20 +1789,20 @@ describe("CypherProgram", () => {
         } catch (err: any) {
           expect(err.error.errorCode.code).to.equal("PoolFull");
         }
-        // Pool count must remain exactly 16 — no partial state mutation
+        // Pool count must remain exactly 8 — no partial state mutation
         const pool = await program.account.pool.fetch(yesPool);
-        expect(pool.participantCount).to.equal(16);
+        expect(pool.participantCount).to.equal(8);
       });
     });
 
-    // ── Accuracy Micro pool — 8-slot cap ─────────────────────────────
+    // ── Accuracy Micro pool — 4-slot cap ─────────────────────────────
 
-    describe("Accuracy Micro pool — 8-slot cap on place_bet_accuracy", () => {
+    describe("Accuracy Micro pool — 4-slot cap on place_bet_accuracy", () => {
       let accGroupPda: PublicKey;
       let microMktPda: PublicKey;
       let microPool: PublicKey;
       let microVault: PublicKey;
-      // 9 users created in before() so it blocks only place bets with fresh blockhashes
+      // 5 users created in before() so it blocks only place bets with fresh blockhashes
       let funded: { user: Keypair; usdcAccount: PublicKey }[];
 
       before(async () => {
@@ -1812,14 +1833,14 @@ describe("CypherProgram", () => {
           0,
           { accuracy: {} }
         ));
-        // Create all 9 users (8 to fill + 1 for rejection test) here so
+        // Create all 5 users (4 to fill + 1 for rejection test) here so
         // the it blocks only call rpc() with a fresh validator-state.
-        funded = await createFundedUsers(9, 5_000_000);
+        funded = await createFundedUsers(5, 5_000_000);
         await new Promise((r) => setTimeout(r, 2000));
       });
 
-      it("accepts exactly 8 bets filling the Accuracy pool to circuit capacity", async () => {
-        for (const { user, usdcAccount } of funded.slice(0, 8)) {
+      it("accepts exactly 4 bets filling the Accuracy pool to circuit capacity", async () => {
+        for (const { user, usdcAccount } of funded.slice(0, 4)) {
           const positionPda = derivePositionPda(microPool, user.publicKey);
           await program.methods
             .placeBetAccuracy(Buffer.from([42]))
@@ -1839,11 +1860,11 @@ describe("CypherProgram", () => {
             .rpc({ commitment: "confirmed" });
         }
         const pool = await program.account.pool.fetch(microPool);
-        expect(pool.participantCount).to.equal(8);
+        expect(pool.participantCount).to.equal(4);
       });
 
-      it("rejects the 9th bet on a full Accuracy pool with PoolFull", async () => {
-        const { user, usdcAccount } = funded[8];
+      it("rejects the 5th bet on a full Accuracy pool with PoolFull", async () => {
+        const { user, usdcAccount } = funded[4];
         const positionPda = derivePositionPda(microPool, user.publicKey);
         try {
           await program.methods
@@ -1866,10 +1887,459 @@ describe("CypherProgram", () => {
         } catch (err: any) {
           expect(err.error.errorCode.code).to.equal("PoolFull");
         }
-        // Pool count must remain exactly 8 — no partial state mutation
+        // Pool count must remain exactly 4 — no partial state mutation
         const pool = await program.account.pool.fetch(microPool);
-        expect(pool.participantCount).to.equal(8);
+        expect(pool.participantCount).to.equal(4);
       });
+    });
+  });
+
+  // ── init comp defs ─────────────────────────────────────────────────
+  // Initializes the three Arcium computation definitions (settle_yesno,
+  // settle_multioutcome, settle_accuracy) and uploads their circuits.
+  // These must run before any queue_settlement instruction can be called.
+
+  describe("init comp defs", () => {
+    async function initCompDef(circuitName: string): Promise<{
+      compDefPDA: PublicKey;
+      sig: string;
+    }> {
+      const baseSeed = getArciumAccountBaseSeed(
+        "ComputationDefinitionAccount"
+      );
+      const offset = getCompDefAccOffset(circuitName);
+      const compDefPDA = PublicKey.findProgramAddressSync(
+        [baseSeed, program.programId.toBuffer(), offset],
+        getArciumProgramId()
+      )[0];
+
+      const mxeAccount = getMXEAccAddress(program.programId);
+      const mxeAcc = await arciumProgram.account.mxeAccount.fetch(mxeAccount);
+      const lutAddress = getLookupTableAddress(
+        program.programId,
+        mxeAcc.lutOffsetSlot
+      );
+
+      // Map circuit name to the init method
+      let sig: string;
+      const accounts = {
+        compDefAccount: compDefPDA,
+        payer: payer.publicKey,
+        mxeAccount,
+        addressLookupTable: lutAddress,
+      };
+      const rpcOpts = { commitment: "confirmed" as anchor.web3.Commitment };
+
+      if (circuitName === "settle_yesno") {
+        sig = await program.methods
+          .initYesnoCompDef()
+          .accounts(accounts)
+          .signers([payer])
+          .rpc(rpcOpts);
+      } else if (circuitName === "settle_multioutcome") {
+        sig = await program.methods
+          .initMultioutcomeCompDef()
+          .accounts(accounts)
+          .signers([payer])
+          .rpc(rpcOpts);
+      } else {
+        sig = await program.methods
+          .initAccuracyCompDef()
+          .accounts(accounts)
+          .signers([payer])
+          .rpc(rpcOpts);
+      }
+
+      console.log(`Init ${circuitName} comp def tx:`, sig);
+
+      // Upload circuit binary
+      const rawCircuit = fs.readFileSync(`build/${circuitName}.arcis`);
+      await uploadCircuit(
+        provider as anchor.AnchorProvider,
+        circuitName,
+        program.programId,
+        rawCircuit,
+        true,
+        500,
+        {
+          skipPreflight: true,
+          preflightCommitment: "confirmed",
+          commitment: "confirmed",
+        }
+      );
+      console.log(`Uploaded ${circuitName} circuit`);
+
+      return { compDefPDA, sig };
+    }
+
+    // Simplified circuits now fit within Arcium's CU limit:
+    //   settle_yesno:        ~525M ACUs  (was ~15.9B)
+    //   settle_multioutcome: ~525M ACUs  (was ~15.9B)
+    //   settle_accuracy:     ~536M ACUs  (was ~34.7B)
+
+    it("initializes settle_yesno comp def and uploads circuit", async () => {
+      const { compDefPDA } = await initCompDef("settle_yesno");
+      const acc = await arciumProgram.account.computationDefinitionAccount.fetch(compDefPDA);
+      expect(acc).to.not.be.null;
+    });
+
+    it("initializes settle_multioutcome comp def and uploads circuit", async () => {
+      const { compDefPDA } = await initCompDef("settle_multioutcome");
+      const acc = await arciumProgram.account.computationDefinitionAccount.fetch(compDefPDA);
+      expect(acc).to.not.be.null;
+    });
+
+    it("initializes settle_accuracy comp def and uploads circuit", async () => {
+      const { compDefPDA } = await initCompDef("settle_accuracy");
+      const acc = await arciumProgram.account.computationDefinitionAccount.fetch(compDefPDA);
+      expect(acc).to.not.be.null;
+    });
+  });
+
+  // ── queue settlement error paths ───────────────────────────────────
+  // queue_settlement_yesno/multioutcome/accuracy all require:
+  //   1. Comp defs initialized (done above)
+  //   2. Group in Resolving status (instruction body check)
+  // We can't reach Resolving state (lock_timestamp in future), so we
+  // verify the calls are rejected and group state is unchanged.
+  // Current expected error: AccountNotInitialized (comp def not init'd).
+
+  describe("queue settlement error paths", () => {
+    let yesnoGroupPda: PublicKey;
+    let yesnoMktPda: PublicKey;
+    let yesnoPool: PublicKey;
+
+    let multiGroupPda: PublicKey;
+    let multiMktPda: PublicKey;
+    let multiPool: PublicKey;
+
+    let accGroupPda: PublicKey;
+    let accMktPda: PublicKey;
+    let accPool: PublicKey;
+
+    before(async () => {
+      // YesNo setup
+      ({ marketGroupPda: yesnoGroupPda } = await createMarketGroup(
+        { yesNo: {} },
+        { crypto: {} },
+        "Queue test: Will BTC hit $200k?",
+        { creatorResolved: {} },
+        lockTs,
+        resolveDeadline,
+        []
+      ));
+      yesnoMktPda = marketPda(yesnoGroupPda, 0);
+      await program.methods
+        .createFlatMarket()
+        .accounts({
+          creator: provider.wallet.publicKey,
+          cyperMarket: cyperMarketPda,
+          marketGroup: yesnoGroupPda,
+          market: yesnoMktPda,
+          usdcMint,
+          systemProgram: SystemProgram.programId,
+        })
+        .rpc({ commitment: "confirmed" });
+      ({ pool: yesnoPool } = await createPool(
+        yesnoGroupPda,
+        yesnoMktPda,
+        0,
+        { yes: {} }
+      ));
+
+      // MultiOutcome setup
+      ({ marketGroupPda: multiGroupPda } = await createMarketGroup(
+        { multiOutcome: {} },
+        { sports: {} },
+        "Queue test: Who wins 2026 World Cup?",
+        { creatorResolved: {} },
+        lockTs,
+        resolveDeadline,
+        [Buffer.alloc(32, 1), Buffer.alloc(32, 2), Buffer.alloc(32, 3)]
+      ));
+      multiMktPda = marketPda(multiGroupPda, 0);
+      await program.methods
+        .createFlatMarket()
+        .accounts({
+          creator: provider.wallet.publicKey,
+          cyperMarket: cyperMarketPda,
+          marketGroup: multiGroupPda,
+          market: multiMktPda,
+          usdcMint,
+          systemProgram: SystemProgram.programId,
+        })
+        .rpc({ commitment: "confirmed" });
+      ({ pool: multiPool } = await createPool(
+        multiGroupPda,
+        multiMktPda,
+        0,
+        { outcome: { "0": 0 } }
+      ));
+
+      // Accuracy setup
+      ({ marketGroupPda: accGroupPda } = await createMarketGroup(
+        { accuracy: {} },
+        { economy: {} },
+        "Queue test: What will ETH price be?",
+        { pyth: {} },
+        lockTs,
+        resolveDeadline,
+        []
+      ));
+      accMktPda = marketPda(accGroupPda, 0);
+      await program.methods
+        .createTierMarket({ micro: {} })
+        .accounts({
+          creator: provider.wallet.publicKey,
+          cyperMarket: cyperMarketPda,
+          marketGroup: accGroupPda,
+          market: accMktPda,
+          usdcMint,
+          systemProgram: SystemProgram.programId,
+        })
+        .rpc({ commitment: "confirmed" });
+      ({ pool: accPool } = await createPool(
+        accGroupPda,
+        accMktPda,
+        0,
+        { accuracy: {} }
+      ));
+    });
+
+    it("rejects queue_settlement_yesno on an Open group", async () => {
+      const computationOffset = new anchor.BN(randomBytes(8), "hex");
+      const mxeAccount = getMXEAccAddress(program.programId);
+      const compDefOffset = Buffer.from(
+        getCompDefAccOffset("settle_yesno")
+      ).readUInt32LE();
+
+      let succeeded = false;
+      try {
+        await program.methods
+          .queueSettlementYesno(
+            computationOffset,
+            [[...Buffer.alloc(32, 1)]],        // encrypted_positions
+            [...Buffer.alloc(32, 0xaa)],        // pubkey
+            new anchor.BN(0),                   // nonce
+            0                                   // resolved_side
+          )
+          .accountsPartial({
+            payer: payer.publicKey,
+            marketGroup: yesnoGroupPda,
+            market: yesnoMktPda,
+            pool: yesnoPool,
+            mxeAccount,
+            mempoolAccount: getMempoolAccAddress(
+              arciumEnv.arciumClusterOffset
+            ),
+            executingPool: getExecutingPoolAccAddress(
+              arciumEnv.arciumClusterOffset
+            ),
+            computationAccount: getComputationAccAddress(
+              arciumEnv.arciumClusterOffset,
+              computationOffset
+            ),
+            compDefAccount: getCompDefAccAddress(
+              program.programId,
+              compDefOffset
+            ),
+            clusterAccount: getClusterAccAddress(
+              arciumEnv.arciumClusterOffset
+            ),
+          })
+          .signers([payer])
+          .rpc({ skipPreflight: true, commitment: "confirmed" });
+        succeeded = true;
+      } catch {
+        // Expected — AccountNotInitialized (comp def not init'd) or
+        // MarketNotResolving (if comp def were init'd)
+      }
+      expect(succeeded, "queue_settlement_yesno must be rejected").to.be.false;
+    });
+
+    it("rejects queue_settlement_multioutcome on an Open group", async () => {
+      const computationOffset = new anchor.BN(randomBytes(8), "hex");
+      const mxeAccount = getMXEAccAddress(program.programId);
+      const compDefOffset = Buffer.from(
+        getCompDefAccOffset("settle_multioutcome")
+      ).readUInt32LE();
+
+      let succeeded = false;
+      try {
+        await program.methods
+          .queueSettlementMultioutcome(
+            computationOffset,
+            [[...Buffer.alloc(32, 1)]],        // encrypted_positions
+            [...Buffer.alloc(32, 0xbb)],        // pubkey
+            new anchor.BN(0),                   // nonce
+            0                                   // resolved_outcome
+          )
+          .accountsPartial({
+            payer: payer.publicKey,
+            marketGroup: multiGroupPda,
+            market: multiMktPda,
+            pool: multiPool,
+            mxeAccount,
+            mempoolAccount: getMempoolAccAddress(
+              arciumEnv.arciumClusterOffset
+            ),
+            executingPool: getExecutingPoolAccAddress(
+              arciumEnv.arciumClusterOffset
+            ),
+            computationAccount: getComputationAccAddress(
+              arciumEnv.arciumClusterOffset,
+              computationOffset
+            ),
+            compDefAccount: getCompDefAccAddress(
+              program.programId,
+              compDefOffset
+            ),
+            clusterAccount: getClusterAccAddress(
+              arciumEnv.arciumClusterOffset
+            ),
+          })
+          .signers([payer])
+          .rpc({ skipPreflight: true, commitment: "confirmed" });
+        succeeded = true;
+      } catch {
+        // Expected — AccountNotInitialized (comp def not init'd) or
+        // MarketNotResolving (if comp def were init'd)
+      }
+      expect(succeeded, "queue_settlement_multioutcome must be rejected").to.be
+        .false;
+    });
+
+    it("rejects queue_settlement_accuracy on an Open group", async () => {
+      const computationOffset = new anchor.BN(randomBytes(8), "hex");
+      const mxeAccount = getMXEAccAddress(program.programId);
+      const compDefOffset = Buffer.from(
+        getCompDefAccOffset("settle_accuracy")
+      ).readUInt32LE();
+
+      let succeeded = false;
+      try {
+        await program.methods
+          .queueSettlementAccuracy(
+            computationOffset,
+            [[...Buffer.alloc(32, 1)]],        // encrypted_positions
+            [...Buffer.alloc(32, 0xcc)],        // pubkey
+            new anchor.BN(0),                   // nonce
+            new anchor.BN(152_500)              // resolved_value
+          )
+          .accountsPartial({
+            payer: payer.publicKey,
+            marketGroup: accGroupPda,
+            market: accMktPda,
+            pool: accPool,
+            mxeAccount,
+            mempoolAccount: getMempoolAccAddress(
+              arciumEnv.arciumClusterOffset
+            ),
+            executingPool: getExecutingPoolAccAddress(
+              arciumEnv.arciumClusterOffset
+            ),
+            computationAccount: getComputationAccAddress(
+              arciumEnv.arciumClusterOffset,
+              computationOffset
+            ),
+            compDefAccount: getCompDefAccAddress(
+              program.programId,
+              compDefOffset
+            ),
+            clusterAccount: getClusterAccAddress(
+              arciumEnv.arciumClusterOffset
+            ),
+          })
+          .signers([payer])
+          .rpc({ skipPreflight: true, commitment: "confirmed" });
+        succeeded = true;
+      } catch {
+        // Expected — AccountNotInitialized (comp def not init'd) or
+        // MarketNotResolving (if comp def were init'd)
+      }
+      expect(succeeded, "queue_settlement_accuracy must be rejected").to.be
+        .false;
+    });
+
+    it("group status unchanged after failed queue settlement calls", async () => {
+      const yesnoGroup = await program.account.marketGroup.fetch(
+        yesnoGroupPda
+      );
+      expect(yesnoGroup.status).to.deep.equal({ open: {} });
+
+      const multiGroup = await program.account.marketGroup.fetch(
+        multiGroupPda
+      );
+      expect(multiGroup.status).to.deep.equal({ open: {} });
+
+      const accGroup = await program.account.marketGroup.fetch(accGroupPda);
+      expect(accGroup.status).to.deep.equal({ open: {} });
+    });
+  });
+
+  // ── accuracy_send_fees ─────────────────────────────────────────────
+  // Called by backend after settle_accuracy_callback to send platform
+  // fees from pool vault to treasury.  Requires pool.status == Settled.
+
+  describe("accuracy_send_fees", () => {
+    let accGroupPda: PublicKey;
+    let accMktPda: PublicKey;
+    let accPool: PublicKey;
+    let accVault: PublicKey;
+
+    before(async () => {
+      ({ marketGroupPda: accGroupPda } = await createMarketGroup(
+        { accuracy: {} },
+        { economy: {} },
+        "Fee test: What will gold price be?",
+        { pyth: {} },
+        lockTs,
+        resolveDeadline,
+        []
+      ));
+      accMktPda = marketPda(accGroupPda, 0);
+      await program.methods
+        .createTierMarket({ micro: {} })
+        .accounts({
+          creator: provider.wallet.publicKey,
+          cyperMarket: cyperMarketPda,
+          marketGroup: accGroupPda,
+          market: accMktPda,
+          usdcMint,
+          systemProgram: SystemProgram.programId,
+        })
+        .rpc({ commitment: "confirmed" });
+      ({ pool: accPool, vault: accVault } = await createPool(
+        accGroupPda,
+        accMktPda,
+        0,
+        { accuracy: {} }
+      ));
+    });
+
+    it("rejects accuracy_send_fees on a non-settled pool (PoolNotSettled)", async () => {
+      const vaultAuth = deriveVaultAuthPda(accPool);
+
+      try {
+        await program.methods
+          .accuracySendFees(new anchor.BN(1_000_000))
+          .accounts({
+            pool: accPool,
+            poolVault: accVault,
+            poolVaultAuthority: vaultAuth,
+            treasuryUsdc: creatorUsdcAccount, // reuse existing USDC account
+            tokenProgram: TOKEN_PROGRAM_ID,
+          })
+          .rpc();
+        expect.fail("Expected PoolNotSettled error");
+      } catch (err: any) {
+        expect(err.error.errorCode.code).to.equal("PoolNotSettled");
+      }
+    });
+
+    it("pool status unchanged after failed accuracy_send_fees call", async () => {
+      const pool = await program.account.pool.fetch(accPool);
+      expect(pool.status).to.deep.equal({ open: {} });
     });
   });
 });

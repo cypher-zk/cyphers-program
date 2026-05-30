@@ -319,9 +319,9 @@ pub mod cypher_program {
             CyperError::InvalidPayloadSize
         );
 
-        // Pool capacity guard — circuit arrays are fixed at 16 slots for YesNo/MultiOutcome.
-        // Without this, bets beyond slot 16 are silently ignored at settlement and USDC is locked.
-        require!(pool.participant_count < 16, CyperError::PoolFull);
+        // Pool capacity guard — circuit arrays are fixed at 8 slots for YesNo/MultiOutcome.
+        // Without this, bets beyond slot 8 are silently ignored at settlement and USDC is locked.
+        require!(pool.participant_count < 8, CyperError::PoolFull);
 
         // validate pool_index per market type
         match group.market_type {
@@ -426,9 +426,9 @@ pub mod cypher_program {
             CyperError::InvalidPayloadSize
         );
 
-        // Pool capacity guard — circuit array is fixed at 8 slots for Accuracy.
-        // Without this, bets beyond slot 8 are silently ignored at settlement and USDC is locked.
-        require!(pool.participant_count < 8, CyperError::PoolFull);
+        // Pool capacity guard — circuit array is fixed at 4 slots for Accuracy.
+        // Without this, bets beyond slot 4 are silently ignored at settlement and USDC is locked.
+        require!(pool.participant_count < 4, CyperError::PoolFull);
 
         // Fixed amount — exactly the tier's entry fee
         let bet_size = market.bet_size;
@@ -591,7 +591,6 @@ pub mod cypher_program {
         ctx: Context<QueueSettlementYesNo>,
         computation_offset: u64,
         encrypted_positions: Vec<[u8; 32]>, // encrypted side per position
-        stakes: Vec<u64>,                   // plaintext stake per position (public)
         pubkey: [u8; 32],
         nonce: u128,
         resolved_side: u8,
@@ -610,30 +609,17 @@ pub mod cypher_program {
             clock.unix_timestamp > ctx.accounts.market_group.dispute_deadline.unwrap_or(0),
             CyperError::DisputeWindowActive
         );
-        require!(
-            encrypted_positions.len() == stakes.len(),
-            CyperError::PayoutTableMismatch
-        );
 
         ctx.accounts.sign_pda_account.bump = ctx.bumps.sign_pda_account;
 
-        // Build Arcium args:
-        //   - plaintext oracle params (resolved_side, fee bps)
-        //   - plaintext stakes (already public on-chain)
-        //   - encrypted side per position
+        // Simplified circuit: only needs resolved_side + encrypted positions
+        // Fees and payouts computed by backend from public on-chain data
         let mut args = ArgBuilder::new()
             .x25519_pubkey(pubkey)
             .plaintext_u128(nonce)
             .plaintext_u8(resolved_side)
-            .plaintext_u16(ctx.accounts.market.lp_fee_bps)
-            .plaintext_u16(ctx.accounts.market.protocol_fee_bps)
             .plaintext_u32(encrypted_positions.len() as u32);
 
-        // plaintext stakes
-        for s in stakes.iter() {
-            args = args.plaintext_u64(*s);
-        }
-        // encrypted side
         for ct in encrypted_positions.iter() {
             args = args.encrypted_u8(*ct);
         }
@@ -674,7 +660,6 @@ pub mod cypher_program {
         ctx: Context<QueueSettlementMultiOutcome>,
         computation_offset: u64,
         encrypted_positions: Vec<[u8; 32]>,
-        stakes: Vec<u64>,
         pubkey: [u8; 32],
         nonce: u128,
         resolved_outcome: u8,
@@ -693,10 +678,6 @@ pub mod cypher_program {
             clock.unix_timestamp > ctx.accounts.market_group.dispute_deadline.unwrap_or(0),
             CyperError::DisputeWindowActive
         );
-        require!(
-            encrypted_positions.len() == stakes.len(),
-            CyperError::PayoutTableMismatch
-        );
 
         ctx.accounts.sign_pda_account.bump = ctx.bumps.sign_pda_account;
 
@@ -704,13 +685,8 @@ pub mod cypher_program {
             .x25519_pubkey(pubkey)
             .plaintext_u128(nonce)
             .plaintext_u8(resolved_outcome)
-            .plaintext_u16(ctx.accounts.market.lp_fee_bps)
-            .plaintext_u16(ctx.accounts.market.protocol_fee_bps)
             .plaintext_u32(encrypted_positions.len() as u32);
 
-        for s in stakes.iter() {
-            args = args.plaintext_u64(*s);
-        }
         for ct in encrypted_positions.iter() {
             args = args.encrypted_u8(*ct);
         }
@@ -743,7 +719,6 @@ pub mod cypher_program {
         pubkey: [u8; 32],
         nonce: u128,
         resolved_value: u64, // oracle answer × 1000
-        decay_exponent: u8,  // default 6
     ) -> Result<()> {
         let clock = Clock::get()?;
 
@@ -762,13 +737,12 @@ pub mod cypher_program {
 
         ctx.accounts.sign_pda_account.bump = ctx.bumps.sign_pda_account;
 
+        // Simplified circuit: only needs resolved_value + encrypted predictions
+        // Median, weights, payouts computed by backend from decrypted errors
         let mut args = ArgBuilder::new()
             .x25519_pubkey(pubkey)
             .plaintext_u128(nonce)
             .plaintext_u64(resolved_value)
-            .plaintext_u64(ctx.accounts.market.bet_size) // fixed entry fee
-            .plaintext_u16(ctx.accounts.market.protocol_fee_bps) // = accuracy_platform_fee_bps
-            .plaintext_u8(decay_exponent)
             .plaintext_u32(encrypted_positions.len() as u32);
 
         for ct in encrypted_positions.iter() {
