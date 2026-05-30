@@ -12,9 +12,19 @@ import {
 import { expect } from "chai";
 
 describe("CypherProgram", () => {
-  anchor.setProvider(anchor.AnchorProvider.env());
+  // Use disableBlockhashCaching to avoid "Blockhash not found" errors on fast
+  // Arcium localnet validators where cached blockhashes expire in ~5 seconds.
+  const envProvider = anchor.AnchorProvider.env();
+  const connection = new anchor.web3.Connection(
+    envProvider.connection.rpcEndpoint,
+    { commitment: "confirmed", disableBlockhashCaching: true }
+  );
+  const provider = new anchor.AnchorProvider(connection, envProvider.wallet, {
+    commitment: "confirmed",
+    preflightCommitment: "confirmed",
+  });
+  anchor.setProvider(provider);
   const program = anchor.workspace.CypherProgram as Program<CypherProgram>;
-  const provider = anchor.getProvider() as anchor.AnchorProvider;
 
   const [cyperMarketPda] = PublicKey.findProgramAddressSync(
     [Buffer.from("cyper_market")],
