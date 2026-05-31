@@ -1,0 +1,3 @@
+[test]
+# sdk.localnet.ts requires `arcium localnet` — run explicitly:
+#   bun test sdk/tests/sdk.localnet.ts

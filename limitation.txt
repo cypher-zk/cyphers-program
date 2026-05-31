@@ -1,0 +1,333 @@
+================================================================================
+ARCIUM LIMITATIONS & CONSTRAINTS — CYPHER PROGRAM
+================================================================================
+Compiled from: docs.arcium.com + project experience (circuits.rs, queue_settlement)
+Last updated: 2026-05-31
+================================================================================
+
+
+────────────────────────────────────────────────────────────────────────────────
+1. SUPPORTED ARCIS TYPES
+────────────────────────────────────────────────────────────────────────────────
+
+NATIVE SECRET TYPES (encrypted MPC values):
+  SecretU8, SecretU16, SecretU32, SecretU64   — unsigned integers
+  SecretI8, SecretI16, SecretI32, SecretI64   — signed integers
+  SecretBool                                  — boolean
+
+WRAPPERS / COMPOSITE:
+  ArcisArray<T, N>    — fixed-size array of secret elements (N must be a const)
+  ArcisStruct         — custom structs where fields are secret types
+  Tuple of secrets    — can bundle outputs without extra encryption cost
+
+PUBLIC TYPES (non-secret, usable in circuits):
+  u8, u16, u32, u64, i8, i16, i32, i64, bool  — standard Rust primitives
+  Fixed-size arrays of public types
+  Structs of public types
+
+NOT SUPPORTED IN CIRCUITS:
+  Vec<T>              — dynamic length, shape unknown at compile time
+  String / &str       — dynamic length
+  HashMap / BTreeMap  — dynamic shape
+  Option<T>           — use SecretBool flag + branchless select instead
+  Box<T>, Rc<T>       — heap allocation not supported
+  Trait objects       — dynamic dispatch not supported
+  Closures            — not supported as circuit inputs
+
+
+────────────────────────────────────────────────────────────────────────────────
+2. CONTROL FLOW RESTRICTIONS
+────────────────────────────────────────────────────────────────────────────────
+
+NOT ALLOWED:
+  while / loop                — unbounded iteration, shape unknown at compile time
+  break / continue            — alters loop shape at runtime
+  early return                — alters circuit shape at runtime
+  .reveal() inside if/else    — cannot branch on decryption
+  .from_arcis() inside if/else — cannot branch on secret input
+
+ALLOWED:
+  for loops with const bounds — shape fixed at compile time
+  if / else                   — BOTH branches always execute (cost = sum of both)
+  match                       — fully enumerable, both/all arms execute
+  if let                      — allowed but both arms still execute
+  Bounded recursion (const depth) — technically allowed if unrollable
+
+KEY INSIGHT — BOTH BRANCHES ALWAYS EXECUTE:
+  if secret_condition {
+      expensive_op();    // always runs
+  } else {
+      other_op();        // always runs too
+  }
+  Total cost = expensive_op cost + other_op cost
+  → Do not use if/else to "skip" expensive operations on secrets.
+  → Use branchless arithmetic (mux-select, multiply-by-flag) instead.
+
+
+────────────────────────────────────────────────────────────────────────────────
+3. OUTPUT SIZE LIMIT (CALLBACK)
+────────────────────────────────────────────────────────────────────────────────
+
+MAX OUTPUT SIZE: ~1,232 bytes
+  - The MPC result is returned via a Solana CPI callback.
+  - The callback payload must fit in a single Solana transaction.
+  - Exceeding this limit causes: OutputTooLarge error at settlement time.
+  - This limits how many encrypted outputs you can return per computation.
+
+STRATEGY:
+  - Bundle multiple outputs into a single ArcisStruct or tuple.
+  - Each .reveal() / encrypted output adds overhead — batch them.
+  - Return aggregate values (winner index, payout amounts) rather than
+    re-encrypting all individual secret inputs.
+
+
+────────────────────────────────────────────────────────────────────────────────
+4. OPERATION COSTS (ACUs — Arcium Computation Units)
+────────────────────────────────────────────────────────────────────────────────
+
+CHEAP (O(1), optimized):
+  +  Addition              — very cheap, ~linear in bit width
+  -  Subtraction           — same as addition
+  *  Multiplication        — optimized via preprocessing, moderate cost
+  == Equality check        — cheap relative to ordering
+
+EXPENSIVE:
+  <, >, <=, >=  Comparisons  — bit decomposition required, expensive
+                               ~O(bit_width) multiplications per comparison
+  /  Division                — multiple internal operations, very expensive
+  %  Modulo                  — same as division, very expensive
+  [i] Dynamic indexing       — O(n) mux-select over entire array
+                               (i is a secret/runtime value, not a const)
+
+WEIGHT LIMIT:
+  Max circuit weight: ~536,000,000 ACUs
+  Cypher circuits after optimization:
+    - yesno_settlement:       ~525M ACUs  (8 bettors)
+    - multioutcome_settlement: ~530M ACUs (8 bettors, estimated)
+    - accuracy_settlement:     ~510M ACUs (4 bettors)
+  These are very close to the limit — DO NOT add comparisons or loops
+  without re-profiling.
+
+
+────────────────────────────────────────────────────────────────────────────────
+5. CIRCUIT SHAPE FIXED AT COMPILE TIME
+────────────────────────────────────────────────────────────────────────────────
+
+- The number of inputs, outputs, and all array sizes must be known at
+  compile time as Rust const generics or literals.
+- You CANNOT have a circuit that processes "N bettors" where N is a
+  runtime parameter — N must be a compile-time const.
+- Changing array sizes or adding new inputs = recompiling + redeploying
+  the circuit + re-registering the comp def on-chain.
+
+IMPLICATION FOR CYPHER:
+  Pool caps are dictated by circuit array sizes, not program logic:
+    YESNO_POOL_CAP    = 8   (fixed in yesno circuit)
+    MULTI_POOL_CAP    = 8   (fixed in multioutcome circuit)
+    ACCURACY_POOL_CAP = 4   (fixed in accuracy circuit — heavier per-bettor cost)
+
+
+────────────────────────────────────────────────────────────────────────────────
+6. BEST PRACTICES (performance)
+────────────────────────────────────────────────────────────────────────────────
+
+DO:
+  ✓ Reuse comparison results — store in a variable, never recompute the same
+    secret comparison twice
+      let cmp = a.gt(b);        // compute once
+      let x = cmp.select(v1, v2);
+      let y = cmp.select(v3, v4); // reuse cmp
+
+  ✓ Use branchless arithmetic instead of if/else on secrets:
+      // BAD:
+      if secret_flag { result = a; } else { result = b; }
+      // GOOD (one mux, both branches cost anyway):
+      let result = secret_flag.select(a, b);
+
+  ✓ Batch confidential outputs into a single struct/tuple — avoid
+    encrypting results separately when they can be bundled.
+
+  ✓ Prefer public constants for threshold values — if the threshold is
+    known at compile time, use a literal, not a secret.
+
+  ✓ Replace dynamic indexing with counting/accumulation patterns:
+      // BAD: secret_index into array → O(n) mux every access
+      let val = arr[secret_idx];
+      // GOOD: accumulate while iterating with a match flag
+      let mut result = 0u64;
+      let mut found = false;
+      for i in 0..N { if i == known_idx { result = arr[i]; found = true; } }
+
+  ✓ Use compile-time const for decay exponents / config values to avoid
+    unrolling all iterations.
+
+AVOID:
+  ✗ Division or modulo on secret values (use multiplication + reciprocal
+    approximation or restructure the formula)
+  ✗ Recomputing the same comparison multiple times
+  ✗ Dynamic (secret) array indices — forces full O(n) scan
+  ✗ Nested comparisons inside loops (cost multiplies)
+  ✗ Outputting more than ~1,232 bytes from a single computation
+
+
+────────────────────────────────────────────────────────────────────────────────
+7. TESTING LIMITATIONS
+────────────────────────────────────────────────────────────────────────────────
+
+- #[instruction] circuit functions CANNOT be unit tested directly.
+  They require the full MPC runtime (3+ nodes) to execute.
+- Local testing requires `arcium localnet` (spins up local MPC nodes).
+- Standard Rust unit tests (#[test]) cannot call into Arcium circuits.
+- Devnet tests are end-to-end only — no circuit-level introspection.
+- Circuit compilation errors only surface at `arcium build` time, not
+  at `cargo test` time.
+
+
+────────────────────────────────────────────────────────────────────────────────
+8. ENCRYPTED INPUT FORMAT (FRONTEND → PROGRAM)
+────────────────────────────────────────────────────────────────────────────────
+
+- Prediction values must be encrypted client-side before sending to the program.
+- Encryption uses the Arcium cluster's public key (obtained via SDK/RPC).
+- Encrypted payload is passed as `encrypted_prediction: Vec<u8>` to placeBet.
+- The program stores the raw encrypted bytes on-chain in the Position account.
+- The MPC nodes decrypt during settlement — the program never sees plaintext.
+
+FRONTEND FLOW:
+  1. Fetch Arcium cluster pubkey from the cluster account on-chain.
+  2. Encrypt prediction value with cluster pubkey (arcium client lib).
+  3. Pass encrypted bytes as instruction argument to placeBet / placeBetAccuracy.
+  4. After settlement, the callback writes the resolved payout — still encrypted
+     for the recipient if needed, or revealed as a public u64.
+
+
+────────────────────────────────────────────────────────────────────────────────
+9. WORKAROUND — HYBRID OFF-CHAIN / ON-CHAIN SETTLEMENT PATTERN
+────────────────────────────────────────────────────────────────────────────────
+
+PROBLEM:
+  Arcium circuits are near the weight limit (~525M / 536M ACUs).
+  Comparisons and loops are extremely expensive inside MPC circuits.
+  Putting all resolution logic in Arcium is not feasible for complex markets.
+
+SOLUTION — move heavy logic to the backend, keep only the secret-dependent
+           computation inside Arcium:
+
+  BACKEND (off-chain, plaintext — you can see all public data):
+    ✓ Determine the winning outcome (oracle result is public)
+    ✓ Count how many bettors are in each bucket
+    ✓ Sort / rank bettors by accuracy score (using public timestamps, etc.)
+    ✓ Compute payout ratios using public pool totals
+    ✓ Any loop, comparison, or division that only touches PUBLIC data
+
+  ARCIUM CIRCUIT (MPC, secret-dependent — bets stay hidden):
+    ✓ Check each bettor's encrypted prediction against the winning outcome
+    ✓ Compute each bettor's payout share based on their hidden bet amount
+    ✓ Multiply encrypted bet amount × payout multiplier (multiplier is public)
+    ✓ Output encrypted payout amounts (or reveal as public u64 if that's fine)
+
+  WHAT STAYS HIDDEN (secret):
+    - Each bettor's prediction value (which outcome they bet on)
+    - Each bettor's exact bet amount (if you want amount privacy)
+    - Whether a specific bettor won or lost
+
+  WHAT CAN BE PUBLIC:
+    - Total pool size (sum of all bets — already on-chain)
+    - Winning outcome (oracle result)
+    - Payout multipliers (computed off-chain from public totals)
+    - Final payout amounts (can be revealed post-settlement)
+
+EXAMPLE FLOW:
+  1. Oracle posts result on-chain (public).
+  2. Backend reads pool state, computes payout_multiplier = total_pool / winning_pool
+     (all public arithmetic, done off-chain).
+  3. Backend calls queue_settlement_yesno passing payout_multiplier as a
+     PUBLIC argument to the circuit.
+  4. Arcium circuit does ONLY:
+       for each bettor:
+         let won = bettor.encrypted_prediction == winning_outcome;  // secret compare
+         let payout = won.select(bet_amount * multiplier, 0u64);    // secret mux
+     → outputs encrypted payouts (or revealed u64s)
+  5. Callback writes payouts to Position accounts.
+
+WHY THIS WORKS:
+  - You cut the most expensive ops (sorting, division, multi-comparison loops)
+    out of the circuit entirely.
+  - The one thing that MUST stay in Arcium is the check of encrypted prediction
+    vs outcome — that's the privacy-critical step.
+  - Everything else is just math on public numbers.
+
+TRADE-OFF:
+  - Backend must be trusted to compute multipliers honestly (or use a verifiable
+    oracle / on-chain computation for the multiplier).
+  - If bet amounts must also be private, the circuit gets heavier again —
+    consider revealing amounts post-settlement.
+
+
+────────────────────────────────────────────────────────────────────────────────
+10. KNOWN BUGS / GOTCHAS IN CYPHER PROGRAM (as of 2026-05-31)
+────────────────────────────────────────────────────────────────────────────────
+
+BUG 1 — queue_settlement_* checks wrong PoolStatus:
+  Location: programs/cypher_program/src/instructions/queue_settlement_*.rs
+  Issue:    The instruction guard checks `PoolStatus::Locked` but the pool
+            state machine goes Open → Settling → Settled.
+            Nothing in the program ever sets a pool to PoolStatus::Locked.
+  Result:   queue_settlement_yesno / queue_settlement_multioutcome /
+            queue_settlement_accuracy will ALWAYS fail with a constraint
+            error in the current deployed code.
+  Fix:      Change the status check from PoolStatus::Locked to
+            PoolStatus::Open (or whatever the pre-settlement status is)
+            in all three queue_settlement instructions.
+
+GOTCHA 1 — cyperMarket not initialized on devnet:
+  The program is deployed at CYPHERKLYj1bZtWv7Xut6Snw13ab1DwdJia5ZSEeVeej
+  but initialize() has never been called.
+  fetchCyperMarket() will return null — you must call initialize() first
+  (admin-only, one-time setup).
+
+GOTCHA 2 — Comp defs must be registered before markets:
+  initYesnoCompDef / initMultioutcomeCompDef / initAccuracyCompDef must be
+  called (admin, once) before any pool can be created or settled.
+  These register the circuit computation definitions with Arcium on-chain.
+
+GOTCHA 3 — Pool capacity is hard-coded to circuit array size:
+  You cannot create a pool with more bettors than the circuit supports.
+  Attempting to do so will cause an out-of-bounds error in the MPC circuit,
+  not a clean Anchor constraint error.
+
+GOTCHA 4 — Arcium cluster account must exist at the address used during init:
+  The cluster PDA is derived from @arcium-hq/client helpers. If the cluster
+  account does not exist on the target network, comp def registration fails.
+  Always verify with getClusterAccAddress() before calling initXxxCompDef.
+
+
+────────────────────────────────────────────────────────────────────────────────
+11. QUICK REFERENCE — WHAT YOU CAN AND CANNOT DO
+────────────────────────────────────────────────────────────────────────────────
+
+CAN DO:
+  ✓ Fixed-size arrays of secret types
+  ✓ Structs with secret fields
+  ✓ Bounded for loops (const upper bound)
+  ✓ if/else and match (both branches execute — account for cost)
+  ✓ Addition, subtraction, multiplication on secrets
+  ✓ Equality checks on secrets
+  ✓ .reveal() and .from_arcis() at top-level circuit scope
+  ✓ Returning tuples / structs of secret outputs
+  ✓ Public constants as circuit parameters
+
+CANNOT DO:
+  ✗ Vec, String, HashMap (dynamic size)
+  ✗ while / loop / break / continue (unbounded)
+  ✗ Early return from circuit functions
+  ✗ .reveal() or .from_arcis() inside if/else blocks
+  ✗ Division or modulo on secret values (very expensive, often infeasible)
+  ✗ Dynamic (secret) array indexing without O(n) cost
+  ✗ Outputs larger than ~1,232 bytes total per computation
+  ✗ Circuits exceeding ~536M ACUs total weight
+  ✗ Unit-testing circuit functions without MPC runtime
+
+================================================================================
+END OF LIMITATIONS FILE
+================================================================================
